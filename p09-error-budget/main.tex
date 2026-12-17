@@ -1,0 +1,112 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{hyperref}
+
+\sisetup{
+  detect-all,
+  per-mode = symbol,
+}
+
+\title{Error Budget and Coordinate Mapping for a Low-Cost 2-Axis Gantry}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\section{System Description}
+The instrument is a 2-axis gantry that moves a sensor over a surface and records a reading at each point. All values below are design assumptions until the hardware is built and measured. Each axis uses a NEMA 17 stepper motor (200 steps per revolution) driving a lead screw that advances 8 mm per revolution, with 150 mm of travel. Each motor is driven by an A4988-class driver at 16x microstepping, and the carriage rides on 8 mm steel rods with linear bearings. The sensor is yet to be decided.
+
+% ---------------------------------------------------------------------------
+\section{Resolution}
+One full motor step moves the carriage 8 mm / 200 = 40 µm. At 16x microstepping the commanded increment is 2.5 µm. This is not the smallest move the stage can reliably make: friction and low incremental torque between full-step positions are expected to make real microstep motion less uniform. The achievable increment will be measured. Assumptions: each screw is coupled directly to its motor shaft through a flexible coupler, with no belt or gearing. Both axes are mechanically identical. Homing uses mechanical limit switches. The lead-screw lead accuracy and the sensor are not yet specified. The offset between the sensor and the carriage datum will be determined during the build. Each lead screw is fixed at the motor end and free at the other end. The sensor is rigidly mounted on the carriage. Scanning is first done unidirectionally, then bidirectionally, to isolate the effect of backlash.
+
+% ---------------------------------------------------------------------------
+\section{Error Sources}
+% ---------------------------------------------------------------------------
+
+\begin{description}
+  \item[Cumulative lead error.] Threads are never cut perfectly uniformly along the shaft, so the carriage position drifts from the commanded position as travel increases. Because this error is largely repeatable, measuring the true travel over a long span yields a scale factor that can remove most of it, though temperature and wear leave a residual.
+  \item[Periodic lead error.] Screw eccentricity and bend are expected to add a deviation once per revolution (\SI{8}{\milli\metre} of travel), and thread-form errors may add a component at the \SI{2}{\milli\metre} thread pitch. Which period dominates will be determined by measurement. A lookup table can partially compensate for the repeatable part.
+  \item[Motor step-angle error.] Imperfections in the rotor teeth and magnets place individual full steps slightly off target. The deviation does not accumulate over travel. It is expected to repeat within the four-full-step electrical cycle, possibly with a once-per-revolution component, and the actual pattern will be measured. Because the cause is geometric, it should be repeatable enough to map and partially correct.
+  \item[Microstep non-uniformity.] Friction and the motor's detent torque resist the small changes in coil current between full steps, and the current waveform itself is imperfect, so microsteps are not spaced evenly. The pattern is expected to repeat within the four-full-step electrical cycle. Unlike step-angle error, it depends on friction and load and may differ with approach direction, so it is expected to be less repeatable and harder to map. This is a hypothesis to be tested.
+  \item[Commanded-position quantization.] The controller can only command multiples of the microstep size, so a requested position is rounded to the nearest \SI{2.5}{\micro\metre} grid point, giving a maximum error of $\pm$\SI{1.25}{\micro\metre} and an RMS error of about \SI{0.7}{\micro\metre}. This is a floor set by the design. Although the rounding is deterministic for any single target, it is modelled as uniformly distributed over many arbitrary targets, which is the assumption used when it is included in the root-sum-square estimate.
+  \item[Backlash and axial play.] After a direction reversal, the motor turns through the clearance in the nut, screw, coupler, and end bearings before the carriage moves. The deadband can be measured and compensated in code, which works only while it stays constant, or avoided by approaching every target from the same direction.
+  \item[Rod and bearing play, straightness.] Linear bearings have clearance, and guide rods are never perfectly straight, so the carriage tilts and wanders along its travel. Straightness errors are repeatable and can be mapped, but bearing play cannot be removed in software and is reduced with better parts and careful alignment.
+  \item[X--Y orthogonality.] If the axes are not exactly $90^\circ$ apart, motion along one axis also changes the other coordinate and skews the grid. The out-of-square angle can be measured once and removed with a shear correction during coordinate mapping.
+  \item[Abbe error.] A sensor mounted off the drive axis converts small carriage tilts into position errors of roughly $\delta \approx d\,\theta$, where $d$ is the offset and $\theta$ the tilt angle. The offset $d$ is reduced by design with a stiff carriage and the sensor close to the drive centerline, and once the repeatable part of the tilt $\theta$ is mapped, the corresponding part of $d\,\theta$ can be corrected. The non-repeatable tilt remains as a residual.
+  \item[Thermal expansion (screw, frame, rods).] Heat from the motor and driver, and changes in room temperature, lengthen the screw and frame and so drift the travel scale and the sensor-to-sample distance. If temperature is logged, the drift can be estimated and compensated, although the measured temperature is not exactly that of the part being modelled.
+  \item[Sensor repeatability and spot size.] Sensor noise and averaging over a finite spot make moves much smaller than the spot hard to resolve. Spot size and sensor resolution are different properties, and the sensor must be chosen so that it does not limit the stage.
+  \item[Lost steps (torque margin).] If acceleration, load, or resonance exceed the available motor torque, the motor skips steps and the carriage position is wrong from then on, because the system is open loop. This is treated as a fault condition, not a budget term. It is avoided by limiting acceleration and motor current, and checked by a return-to-home test.
+  \item[Homing repeatability.] Mechanical limit switches do not trip at exactly the same position each time, which shifts the zero point from run to run. This adds a constant offset to a whole scan without distorting its shape.
+\end{description}
+
+\paragraph{Classification.} The errors are sorted into four classes by what software can do with them after measurement, plus two separate cases. \emph{Class 1, correctable with a simple model:} cumulative lead error (a scale factor), X--Y orthogonality (a fixed angle), thermal drift (a temperature estimate, limited by how well the temperature is known), and backlash with axial play (a measured deadband, valid only while it stays constant). \emph{Class 2, correctable with a measured map:} periodic lead error, motor step-angle error, and the repeatable parts of rod straightness and carriage tilt, including the corresponding part of Abbe error. \emph{Class 3, limited by hardware and reduced mainly by design:} bearing play, the non-repeatable part of carriage tilt (and its Abbe contribution), microstep non-uniformity, and the quantization floor set by the microstep size. \emph{Class 4, random:} sensor noise and repeatability, which can be averaged down but not subtracted. Homing repeatability is a separate case, a per-run offset. Lost steps are treated as a fault that is excluded by design and verified by a return-to-home check. This sorting is a hypothesis that the measurement study will test.
+
+\paragraph{Aggregation.} Per-point errors are reported in two ways. The headline figure is the worst-case total, the linear sum of the residual magnitudes of all terms, because most of them (bearing play, microstep non-uniformity, thermal residual, calibration residual) are systematic and bounded rather than random, and combining them by root-sum-square would be optimistic. As a secondary, clearly labeled estimate, root-sum-square is applied only to the terms for which an independence and distribution assumption is stated: sensor noise and quantization (assumed uniformly distributed). Both totals are given before and after correction, with Class 1 and Class 2 terms replaced by their residuals after calibration. Relative accuracy within a scan excludes homing repeatability, since it shifts the whole scan equally; absolute accuracy with respect to the machine origin adds homing repeatability as a separate term. A numerical accuracy target will be set once the sensor is chosen.
+% ---------------------------------------------------------------------------
+\section{Error Budget Table}
+% TODO: fill in typical values, citations, and mark assumption vs. measured.
+% Leave the "Measured" column empty until validation is performed.
+% ---------------------------------------------------------------------------
+
+\begin{table}[htbp]
+  \centering
+  \caption{Error budget.}
+  \label{tab:error-budget}
+  \begin{tabular}{p{3.0cm}p{3.4cm}p{2.8cm}p{2.2cm}p{1.8cm}}
+    \toprule
+    Source & Typical value & Citation & Assumption or measured & Measured \\
+    \midrule
+    Lead error, cumulative over \SI{150}{\milli\metre} (scale error) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Lead error, periodic (per revolution) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Microstep non-uniformity (between full-step positions) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Rod and bearing play, rod straightness & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Backlash and axial play (nut, coupler, end bearings) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    X--Y orthogonality (skew) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Sensor-to-carriage offset (Abbe error) & To be determined at build & --- & Assumption & \\
+    Frame and rod thermal expansion & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Sensor repeatability and spot size & Depends on sensor (undecided) & --- & Assumption & \\
+    Commanded-position quantization & $\pm$\SI{1.25}{\micro\metre} max, about \SI{0.7}{\micro\metre} RMS for a \SI{2.5}{\micro\metre} step & [NEEDS SOURCE: standard uniform-quantization result] & Assumption (calculated) & \\
+    Thermal expansion of screw (steel) & \SIrange{1.7}{2.6}{\micro\metre\per\kelvin} over \SI{150}{\milli\metre} (see note) & [NEEDS SOURCE for coefficient] & Assumption (calculated) & \\
+    Motor step-angle error & about \SI{5}{\percent} of one full step, i.e.\ about \SI{2}{\micro\metre}, non-cumulative & [NEEDS SOURCE: datasheet of the chosen motor] & Assumption & \\
+    Homing repeatability (limit switch) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+\noindent\textit{Note:} for $\alpha \approx 11$--$17\,\si{\micro\metre\per\metre\per\kelvin}$ and an assumed $\Delta T = \SI{5}{\kelvin}$, the screw grows by about \SIrange{8}{13}{\micro\metre}.
+
+% ---------------------------------------------------------------------------
+\section{Coordinate Mapping}
+% TODO: derive the mapping from axis coordinates to work-space coordinates.
+% ---------------------------------------------------------------------------
+
+\subsection*{Ideal mapping}
+% WRITE: step counts to commanded position, step size s, raster scan definition.
+
+\subsection*{Error model}
+% WRITE: the combined equation for the true position, with each term named.
+% Say which terms are estimated by calibration and which remain as residuals.
+
+\subsection*{Bidirectional scanning and sample timing}
+% WRITE: how backlash shifts alternate lines, and how the time offset between
+% sensor reading and position becomes a position error at scan speed.
+
+\subsection*{Resampling}
+% WRITE: how corrected points are interpolated onto a regular grid.
+
+\subsection*{Calibration parameters}
+% WRITE: one line per parameter (k, epsilon, b, periodic map): how it is measured.
+
+% ---------------------------------------------------------------------------
+\section{Validation Plan}
+% TODO: describe how each budget entry will be measured and verified.
+% ---------------------------------------------------------------------------
+
+\end{document}
