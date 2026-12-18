@@ -131,9 +131,9 @@ Magnitude (f in Hz):
 - `H(z)` is the sum of 20 delayed copies of the input, each scaled by `1/M`.
 - The magnitude is 0 when `f*M/fs` is an integer, that is at `f = k * fs/M = k * 50 Hz`.
   Mains hum at 50 Hz falls on the first zero.
-- Gain at 2 Hz: -0.02 dB. Gain at 50 Hz: exact zero (a null of the magnitude). In the pure-sine check this result is below the 1e-8 measurement floor.
+- Gain at 2 Hz: -0.02 dB. Gain at 50 Hz: theoretical null; below the 1e-8 measurement floor (a null of the magnitude). In the pure-sine check this result is below the 1e-8 measurement floor.
 - Delay: `(M-1)/2 = 9.5` samples = 9.5 ms. The moving average has linear phase.
-- Why M = 20: it gives an exact zero at 50 Hz, and it is short (9.5 ms delay).
+- Why M = 20: it gives an theoretical null; below the 1e-8 measurement floor at 50 Hz, and it is short (9.5 ms delay).
 
 ### Filter 2: Windowed-sinc FIR low-pass (`fir`)
 
@@ -206,7 +206,7 @@ Transfer function:
 - Coefficients come from `scipy.signal.iirnotch(50, 5, fs=1000)` (the RBJ cookbook notch formulas).
 - The numerator has zeros on the unit circle at ±50 Hz, so the gain at 50 Hz is 0.
 - `Q = 5` gives a notch bandwidth of `f0/Q = 10 Hz`. Frequencies away from 50 Hz pass almost unchanged.
-- Gain at 2 Hz: 0.00 dB. Gain at 50 Hz: exact zero. In the pure-sine check this result is below the 1e-8 measurement floor.
+- Gain at 2 Hz: 0.00 dB. Gain at 50 Hz: theoretical null; below the 1e-8 measurement floor. In the pure-sine check this result is below the 1e-8 measurement floor.
 - Phase delay at 2 Hz: 0.64 samples = 0.64 ms.
 - Why the notch: it removes only the hum. The white noise stays.
 
@@ -342,9 +342,9 @@ _(Placeholder. The author will write this section.)_
 - `python tools/gen_coeffs.py`: prints the gain at 2 Hz and 50 Hz for each filter and writes `src/filter_coeffs.h`.
 - `tools/build.bat` (MSVC `cl /std:c11 /W4 /O2`): no warnings, builds `build/filter_app.exe`.
 - `clang -std=c99 -Wall -Wextra -Wpedantic -fsyntax-only src/filter_app.c`: no warnings. (Full clang linking failed on this machine because `lld-link` is missing.)
-- C outputs compared with `scipy.signal.lfilter` using the same coefficients: max absolute difference 5.0e-9 for each filter. This equals the rounding of the 8-decimal CSV format.
+- C outputs compared with `scipy.signal.lfilter` using the same coefficients: This equals the rounding of the 8-decimal CSV format.
 - `python tools/evaluate.py`: produced the table above and both plots.
 - `python tools/stage3b.py`: produced the pure-sine gain table (`data/measured_gain.csv`), redrew `plots/freq_response.png` with measured-gain markers, and produced the 20-seed table above.
 - FIR -3 dB frequency from the generated coefficients with `scipy.signal.freqz`: 8.20 Hz.
 
-Code and the first draft of this README were generated with FreeBuff under my specification, review, and edits. See AI_USAGE.md.
+Code and the first draft of this README were generated with FreeBuff under my specification, review, and edits. See ../AI_USAGE.md.
