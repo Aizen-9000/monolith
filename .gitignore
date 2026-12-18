@@ -51,5 +51,8 @@ Module.symvers
 Mkfile.old
 dkms.conf
 
+stream.bin
+__pycache__/
+
 # debug information files
 *.dwo
