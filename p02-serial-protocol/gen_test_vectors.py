@@ -1,43 +1,22 @@
 """Generates test_vectors.txt with verified CRC-16 and COBS wire frames."""
 
 from pathlib import Path
+import binascii
 import struct
 
-from ref_decoder import cobs_decode, crc16_ccitt_false
+from cobs import cobs as _cobs
 
 
 ROOT = Path(__file__).resolve().parent
 
 
-def cobs_encode(data: bytes) -> bytes:
-    out = bytearray([0])
-    code_idx = 0
-    code = 1
-    for i, b in enumerate(data):
-        if b == 0:
-            out[code_idx] = code
-            code_idx = len(out)
-            out.append(0)
-            code = 1
-        else:
-            out.append(b)
-            code += 1
-            if code == 0xFF and i + 1 < len(data):
-                out[code_idx] = code
-                code_idx = len(out)
-                out.append(0)
-                code = 1
-    out[code_idx] = code
-    return bytes(out)
-
-
 def pack_sample_vector(pkt_type: int, seq: int, ts: int, x: int, y: int, adc: int):
     body = struct.pack("<BBIiii", pkt_type, seq, ts, x, y, adc)
-    crc = crc16_ccitt_false(body)
+    crc = binascii.crc_hqx(body, 0xFFFF)
     raw = body + struct.pack("<H", crc)
-    cobs = cobs_encode(raw)
+    cobs = _cobs.encode(raw)
     assert 0 not in cobs
-    assert cobs_decode(cobs) == raw
+    assert _cobs.decode(cobs) == raw
     wire = cobs + b"\x00"
     return crc, raw, wire
 
@@ -85,7 +64,7 @@ def main() -> None:
 
     # 2. SPEC.md Section 5 small 4-byte COBS example
     small_raw = bytes([0x11, 0x00, 0x22, 0x33])
-    small_wire = cobs_encode(small_raw) + b"\x00"
+    small_wire = _cobs.encode(small_raw) + b"\x00"
     lines.append(
         f"cobs_4byte | cobs | 0 0 0 0 0 0 | 0x0000 | {fmt_hex(small_raw)} | {fmt_hex(small_wire)}"
     )
