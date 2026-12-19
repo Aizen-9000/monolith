@@ -80,9 +80,20 @@ Three plots, one per signal: **x**, **y**, **adc**.
 
 ### 3.2 Packets per second
 
-`pps` = number of accepted packets in the last 1.0 s sliding window, divided
-by the window length. The dashboard also shows the total accepted packet
-count since start.
+`pps` counts only accepted packets (`Event.status == "OK"`) whose accept time
+falls in the sliding window `(now - window_s, now]`: the window start is
+exclusive and the window end is inclusive, so a packet exactly at
+`now - window_s` has left the window. The default window length is
+`window_s = 1.0` s (configurable). Rejected frames never count toward `pps`.
+The divisor is always the full configured `window_s`, even before a full
+window has elapsed since start (for example, one accepted packet 0.25 s after
+start with `window_s = 2.0` gives `pps = 0.5`, not `4.0`). The dashboard also
+shows the total accepted packet count since start.
+
+If a frame rate including rejected frames is useful, it is a separate quantity
+`fps` = number of all decoder events (accepted and rejected) in the same
+`(now - window_s, now]` window, divided by `window_s`. It does not affect
+`pps`.
 
 ### 3.3 Counters
 

@@ -113,7 +113,59 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(all(times[i] >= times[i - 1] for i in range(1, len(times))))
         self.assertEqual(times[-1], 49000 / 1e6)
 
+    def test_pps_mix_accepted_and_rejected_exact(self):
+        clock = FakeClock(0.0)
+        core = DashboardCore(maxlen=16, clock=clock, window_s=1.0)
+        good1 = encode_sample(0, 1000, 1, 2, 3)
+        good2 = encode_sample(2, 3000, 4, 5, 6)
+        rejected = b"\x02\x00"
+        clock.t = 0.0
+        core.feed_bytes(good1)
+        clock.t = 0.25
+        core.feed_bytes(rejected)
+        clock.t = 0.5
+        core.feed_bytes(good2)
+        clock.t = 0.75
+        core.feed_bytes(rejected)
+        clock.t = 0.9
+        self.assertEqual(core.counts["OK"], 2)
+        self.assertEqual(core.counts["BAD_COBS"], 2)
+        self.assertEqual(core.pps(), 2.0)
+
+    def test_pps_window_boundary_exact(self):
+        clock = FakeClock(10.0)
+        core = DashboardCore(maxlen=16, clock=clock, window_s=1.0)
+        clock.t = 8.999
+        core.feed_bytes(encode_sample(0, 1000, 1, 2, 3))
+        clock.t = 9.0
+        core.feed_bytes(encode_sample(1, 2000, 1, 2, 3))
+        clock.t = 9.001
+        core.feed_bytes(encode_sample(2, 3000, 1, 2, 3))
+        clock.t = 10.0
+        self.assertEqual(core.pps(), 1.0)
+        self.assertEqual(list(core._accept_clock), [9.001])
+
+    def test_pps_empty_single_and_partial_window_exact(self):
+        empty_core = DashboardCore(maxlen=16, clock=FakeClock(5.0),
+                                   window_s=1.0)
+        self.assertEqual(empty_core.pps(), 0.0)
+
+        clock = FakeClock(0.0)
+        single_core = DashboardCore(maxlen=16, clock=clock, window_s=1.0)
+        single_core.feed_bytes(encode_sample(0, 1000, 1, 2, 3))
+        clock.t = 0.5
+        self.assertEqual(single_core.pps(), 1.0)
+
+        # Less than one window elapsed: divisor is full window_s (2.0),
+        # not elapsed time (0.5).
+        clock2 = FakeClock(10.0)
+        partial_core = DashboardCore(maxlen=16, clock=clock2, window_s=2.0)
+        partial_core.feed_bytes(encode_sample(0, 1000, 1, 2, 3))
+        clock2.t = 10.5
+        self.assertEqual(partial_core.pps(), 0.5)
+
     def test_pps_fake_clock_within_2_percent(self):
+        # Tolerance test only; the exact pps tests above are authoritative.
         clock = FakeClock()
         core = DashboardCore(maxlen=16, clock=clock, window_s=1.0)
         frame = encode_sample(0, 0, 1, 2, 3)
