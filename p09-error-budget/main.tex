@@ -2,6 +2,7 @@
 
 \usepackage[a4paper,margin=1in]{geometry}
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage{booktabs}
 \usepackage{siunitx}
 \usepackage{hyperref}
@@ -64,13 +65,13 @@ One full motor step moves the carriage 8 mm / 200 = 40 µm. At 16x microstepping
     \toprule
     Source & Typical value & Citation & Assumption or measured & Measured \\
     \midrule
-    Lead error, cumulative over \SI{150}{\milli\metre} (scale error) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
+    Lead error, cumulative over \SI{150}{\milli\metre} (per axis, $k_x$ and $k_y$) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     Lead error, periodic (per revolution) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     Microstep non-uniformity (between full-step positions) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     Rod and bearing play, rod straightness & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     Backlash and axial play (nut, coupler, end bearings) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     X--Y orthogonality (skew) & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
-    Sensor-to-carriage offset (Abbe error) & To be determined at build & --- & Assumption & \\
+    Abbe error (sensor offset $d$ times carriage tilt $\theta$) & $d$ to be determined at build; $\theta$ [NEEDS SOURCE] & --- & Assumption & \\
     Frame and rod thermal expansion & [NEEDS SOURCE] & [NEEDS SOURCE] & Assumption & \\
     Sensor repeatability and spot size & Depends on sensor (undecided) & --- & Assumption & \\
     Commanded-position quantization & $\pm$\SI{1.25}{\micro\metre} max, about \SI{0.7}{\micro\metre} RMS for a \SI{2.5}{\micro\metre} step & [NEEDS SOURCE: standard uniform-quantization result] & Assumption (calculated) & \\
@@ -84,25 +85,58 @@ One full motor step moves the carriage 8 mm / 200 = 40 µm. At 16x microstepping
 
 % ---------------------------------------------------------------------------
 \section{Coordinate Mapping}
-% TODO: derive the mapping from axis coordinates to work-space coordinates.
+
 % ---------------------------------------------------------------------------
 
-\subsection*{Ideal mapping}
-% WRITE: step counts to commanded position, step size s, raster scan definition.
+\subsection{Ideal mapping}
 
-\subsection*{Error model}
-% WRITE: the combined equation for the true position, with each term named.
-% Say which terms are estimated by calibration and which remain as residuals.
+Let $n_x$ and $n_y$ be the integer microstep counts of the X and Y axes, measured from the homed position, with positive counts moving the carriage in the positive axis direction. One microstep is the nominal increment $s = \SI{8}{\milli\metre}/(200 \times 16) = \SI{2.5}{\micro\metre}$, assumed equal for both axes because they are mechanically identical; any real difference between the axes is treated as a difference between the scale errors $k_x$ and $k_y$ of the error model. The ideal commanded position is $x_\text{cmd} = n_x s$ and $y_\text{cmd} = n_y s$, so every commanded position is a multiple of $s$.
 
-\subsection*{Bidirectional scanning and sample timing}
+A map is acquired by a raster scan with lines along X. Counts are measured from the position at which homing completes, after the back-off from the limit switch, and the permitted range is $0 \le n_x \le n_{x,\max}$ and $0 \le n_y \le n_{y,\max}$. The maxima are software limits set below the nominal travel of \SI{150}{\milli\metre} (\num{60000} microsteps) to leave room for the end of the guide; both axes are assumed to have the same travel. Let $m_x$ and $m_y$ be positive integers giving the sample spacing along a line and the line spacing in microsteps, and let $(n_{x0}, n_{y0})$ be the scan origin, with $x_0 = n_{x0}\,s$. Let $n_\text{in} = \lceil d_\text{in}/s \rceil$ and $n_\text{out} = \lceil d_\text{out}/s \rceil$ be the lead-in and lead-out in microsteps, where along X the stage must reach the scan speed $v$ before the first sample and the backlash must be taken up, so that $d_\text{in} \ge v^2/(2a) + b$, and the stage must decelerate after the last sample, so that $d_\text{out} \ge v^2/(2a)$, with $a$ the acceleration. The scan is valid only if $n_{x0} \ge n_\text{in}$ and $n_{x0} \le n_{x,\max} - n_\text{out}$. The number of points per line and the number of lines are then
+\begin{equation}
+  N_x = \left\lfloor \frac{n_{x,\max} - n_\text{out} - n_{x0}}{m_x} \right\rfloor + 1, \qquad
+  N_y = \left\lfloor \frac{n_{y,\max} - n_{y0}}{m_y} \right\rfloor + 1,
+\end{equation}
+so that partial points at the edge are discarded. The grid points are
+\begin{equation}
+  (x_i, y_j) = \bigl((n_{x0} + i\,m_x)\,s,\;(n_{y0} + j\,m_y)\,s\bigr), \quad i = 0,\dots,N_x - 1,\; j = 0,\dots,N_y - 1.
+\end{equation}
+Along Y every line step is in the $+Y$ direction, so no lead-in is needed.
+
+Each line starts a lead-in distance before $x_0$ so that the stage reaches its constant scan speed $v$ before the first sample, and readings are taken only in the constant-speed part of the line. Sampling is position-triggered: a reading is started each time the step counter reaches $n_{x0} + i\,m_x$, so the assignment of readings to grid points holds by construction, and the time between samples is $m_x s / v$. The delay between a trigger and the instant at which the sensor output reflects the carriage position shifts the true sample position away from the grid point; this is defined as a net delay $\Delta t$ and treated in Section~\ref{sec:timing}. In the baseline scan every line is traversed in the $+X$ direction, with a return to the start of the line before the next one; a serpentine scan, which alternates direction, is treated as a comparison because it exposes backlash.
+
+These coordinates are those of the carriage datum. The sensor sits at a fixed offset $(d_x, d_y)$ from it, so a reading taken at $(x_i, y_j)$ is placed on the map at $(x_i + d_x,\; y_j + d_y)$. This translation is known and is not an error; the error caused by carriage tilt acting over the offset belongs to the error model. The ideal model assumes that the stage reaches every commanded position exactly. The next subsection adds the errors that move the true position away from this grid.
+
+\subsection{Error model}
+
+The true position of the carriage differs from the commanded one. Each axis is first described along its own guide, with $\sigma_x, \sigma_y \in \{+1, -1\}$ the sign of the last commanded motion of that axis and $N_\text{rev} = 200 \times 16 = 3200$ microsteps per screw revolution (\SI{8}{\milli\metre}):
+\begin{align}
+  u &= (1 + k_x)\,x_\text{cmd} + p_x\!\left(n_x \bmod N_\text{rev}\right) - \tfrac{b_x}{2}\,\sigma_x, \\
+  w &= (1 + k_y)\,y_\text{cmd} + p_y\!\left(n_y \bmod N_\text{rev}\right) - \tfrac{b_y}{2}\,\sigma_y.
+\end{align}
+Here $k$ is the scale error, which stretches or shrinks the whole travel in proportion to the distance moved. Its temperature dependence is $k_x(T) = k_{x0} + \alpha\,(T - T_0)$, and likewise for $k_y$, since a warmer screw is longer. The term $p$ is the largely repeatable periodic lead error: it depends on the rotation angle of the screw, so it repeats every revolution and is stored as a lookup table. The term $b$ is the backlash, the clearance between the nut and the screw: after a reversal the carriage lags the commanded position by $b/2$ in the direction of motion, taking the midpoint of the clearance as the reference, so the position differs by $b$ between the two approach directions. In the baseline scan every line is traversed in $+X$, so $\sigma_x = +1$ throughout and backlash is a constant offset; in a serpentine scan it alternates between lines.
+
+The two axes are then combined. Taking the X axis as the reference, if the Y guide is out of square by a small angle $\varepsilon$,
+\begin{equation}
+  \begin{pmatrix} x_\text{true} \\ y_\text{true} \end{pmatrix}
+  = \begin{pmatrix} 1 & -\sin\varepsilon \\ 0 & \cos\varepsilon \end{pmatrix}
+    \begin{pmatrix} u \\ w \end{pmatrix}
+  \approx \begin{pmatrix} 1 & -\varepsilon \\ 0 & 1 \end{pmatrix}
+    \begin{pmatrix} u \\ w \end{pmatrix}.
+\end{equation}
+A pure X motion produces no Y motion, while a pure Y motion also shifts X by about $-\varepsilon\,y$, so the rectangular grid becomes a parallelogram.
+
+The parameters $k_{x0}, k_{y0}, b_x, b_y, \varepsilon, \Delta t$ and the tables $p_x, p_y$ are estimated by calibration, with $T_0$ the reference temperature. The thermal coefficient $\alpha$ is taken from the material range given in the error table (\SIrange{11}{17}{\micro\metre\per\metre\per\kelvin}), or fitted if the temperature log supports it.
+
+\subsection{Bidirectional scanning and sample timing}
 % WRITE: how backlash shifts alternate lines, and how the time offset between
 % sensor reading and position becomes a position error at scan speed.
 
-\subsection*{Resampling}
+\subsection{Resampling}
 % WRITE: how corrected points are interpolated onto a regular grid.
 
-\subsection*{Calibration parameters}
-% WRITE: one line per parameter (k, epsilon, b, periodic map): how it is measured.
+\subsection{Calibration parameters}
+% WRITE: one line per parameter ($k_{x0}$, $k_{y0}$, $\varepsilon$, $b_x$, $b_y$, periodic maps $p_x$, $p_y$, $\Delta t$): how it is measured.
 
 % ---------------------------------------------------------------------------
 \section{Validation Plan}
