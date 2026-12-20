@@ -1,0 +1,15 @@
+Machine used for measurements
+=============================
+
+CPU model: AMD Ryzen 5 8645HS w/ Radeon 760M Graphics
+CPU identifier: AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD
+Cores: 6 physical, 12 logical
+RAM: 16357158912 bytes (15.23 GiB)
+OS: Microsoft Windows 11 Home Single Language
+OS version: 10.0.26200 (Build 26200)
+Platform: Windows-11-10.0.26200-SP0
+Python: 3.12.4 (tags/v3.12.4:8e8a4ba, Jun  6 2024, 19:30:16) [MSC v.1940 64 bit (AMD64)]
+PySide6: 6.12.1
+pyqtgraph: 0.14.0
+numpy: 1.26.4
+psutil: 6.0.0
