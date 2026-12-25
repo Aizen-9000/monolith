@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Independent floating-point reference check for the p01-motion core."""
+"""Independent floating-point reference check for the p01-motion core.
+
+This oracle assumes exact scheduled ticks and does not model injected callback
+dispatch latency or modeled pin-write delay, so it remains zero-latency only.
+Latency, debounce, and polarity expectations live in tests/test_latency_limit.c
+and the latency runs in the regression tests.
+"""
 
 import math
 import os

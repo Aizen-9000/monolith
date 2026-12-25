@@ -17,7 +17,15 @@ enum {
     EV_NONE = 0,
     EV_DIR_THEN_STEP = 1,
     EV_STEP_RISE = 2,
-    EV_STEP_FALL = 3
+    EV_STEP_FALL = 3,
+    EV_DIR_SETUP = 4,
+    EV_INIT_SAMPLE = 5
+};
+
+enum {
+    LIM_UNKNOWN = 0,
+    LIM_INACTIVE = 1,
+    LIM_ASSERTED = 2
 };
 
 enum {
@@ -41,13 +49,15 @@ enum {
     P_HOMELIMIT = 10,
     P_HOMEDIR = 11,
     P_LIMITEN = 12,
-    P_COUNT = 13
+    P_LATETHRESH = 13,
+    P_LIMITPOL = 14,
+    P_COUNT = 15
 };
 
 static const char *const param_names[P_COUNT] = {
     "SPEED", "ACCEL", "PULSE", "DIRSETUP", "DIRHOLD", "DIRINV",
     "MICROSTEP", "DRYRUN", "HOMESPEED", "HOMEBACKOFF", "HOMELIMIT",
-    "HOMEDIR", "LIMITEN"
+    "HOMEDIR", "LIMITEN", "LATETHRESH", "LIMITPOL"
 };
 
 static stepper_core_t *g_core = NULL;
@@ -67,6 +77,64 @@ static bool has_blocking_fault(const stepper_core_t *core)
                             STEPPER_FAULT_HOMING_FAILED)) != 0U;
 }
 
+static bool limit_read_asserted(const stepper_core_t *core)
+{
+    uint32_t raw_high = hal_limit_read() & HAL_LIMIT_CHANNEL_MASK;
+    uint32_t logical;
+
+    if (core->limit_pol != 0U) {
+        logical = raw_high;
+    } else {
+        logical = (~raw_high) & HAL_LIMIT_CHANNEL_MASK;
+    }
+    return logical != 0U;
+}
+
+static void limit_filter_reset(stepper_core_t *core)
+{
+    core->limit_deb_state = (uint8_t)LIM_UNKNOWN;
+    core->have_limit_sample = false;
+    core->limit_sample_state = 0U;
+    core->limit_sample_us = 0U;
+}
+
+static void limit_filter_seed(stepper_core_t *core, uint32_t timestamp_us)
+{
+    core->have_limit_sample = true;
+    core->limit_sample_us = timestamp_us;
+    core->limit_sample_state = limit_read_asserted(core) ? 1U : 0U;
+}
+
+static bool limit_filter_sample(stepper_core_t *core, uint32_t timestamp_us)
+{
+    bool asserted;
+
+    if (!core->have_limit_sample) {
+        limit_filter_seed(core, timestamp_us);
+        return false;
+    }
+    if (timestamp_us == core->limit_sample_us) {
+        return false;
+    }
+    asserted = limit_read_asserted(core);
+    if ((asserted ? 1U : 0U) == core->limit_sample_state) {
+        core->limit_deb_state = (uint8_t)(asserted ? LIM_ASSERTED : LIM_INACTIVE);
+    }
+    core->limit_sample_state = asserted ? 1U : 0U;
+    core->limit_sample_us = timestamp_us;
+    return true;
+}
+
+static bool limit_state_known(const stepper_core_t *core)
+{
+    return core->limit_deb_state != (uint8_t)LIM_UNKNOWN;
+}
+
+static bool limit_is_asserted(const stepper_core_t *core)
+{
+    return core->limit_deb_state == (uint8_t)LIM_ASSERTED;
+}
+
 static void enter_idle(stepper_core_t *core)
 {
     core->profile_active = false;
@@ -76,6 +144,8 @@ static void enter_idle(stepper_core_t *core)
     core->event_kind = (uint8_t)EV_NONE;
     core->stop_requested = false;
     core->limit_consec = 0U;
+    core->startup_stage = 0U;
+    core->startup_home_pending = false;
 }
 
 static void enter_fault(stepper_core_t *core, uint8_t fault)
@@ -88,13 +158,15 @@ static void enter_fault(stepper_core_t *core, uint8_t fault)
     core->event_kind = (uint8_t)EV_NONE;
     core->stop_requested = false;
     core->limit_consec = 0U;
+    core->startup_stage = 0U;
+    core->startup_home_pending = false;
 }
 
 static void set_defaults(stepper_core_t *core)
 {
     core->speed = 200U;
     core->accel = 400U;
-    core->pulse = 2U;
+    core->pulse = 10U;
     core->dir_setup = 2U;
     core->dir_hold = 2U;
     core->dir_inv = 0U;
@@ -105,6 +177,8 @@ static void set_defaults(stepper_core_t *core)
     core->home_limit = 100000U;
     core->home_dir = (int8_t)-1;
     core->limit_en = 1U;
+    core->late_thresh = 10U;
+    core->limit_pol = 0U;
 }
 
 static void reset_core_state(stepper_core_t *core)
@@ -198,6 +272,23 @@ static uint8_t phase_for_step(const stepper_core_t *core, uint32_t n)
     return (uint8_t)ST_CRUISE;
 }
 
+static uint8_t hal_kind_for_event(uint8_t event_kind)
+{
+    switch (event_kind) {
+    case (uint8_t)EV_DIR_THEN_STEP:
+    case (uint8_t)EV_DIR_SETUP:
+        return (uint8_t)HAL_CB_DIR;
+    case (uint8_t)EV_STEP_RISE:
+        return (uint8_t)HAL_CB_STEP_RISE;
+    case (uint8_t)EV_STEP_FALL:
+        return (uint8_t)HAL_CB_STEP_FALL;
+    case (uint8_t)EV_INIT_SAMPLE:
+        return (uint8_t)HAL_CB_SAMPLE;
+    default:
+        return (uint8_t)HAL_CB_NONE;
+    }
+}
+
 static void schedule_event_at(stepper_core_t *core, uint32_t target_tick,
                               uint8_t event_kind)
 {
@@ -206,7 +297,15 @@ static void schedule_event_at(stepper_core_t *core, uint32_t target_tick,
     uint32_t delay = (diff > 0) ? (uint32_t)diff : 0U;
 
     core->event_kind = event_kind;
-    hal_schedule_us(delay, timer_callback);
+    core->event_target_us = now + delay;
+    hal_schedule_kind_us(hal_kind_for_event(event_kind), delay, timer_callback);
+}
+
+static void schedule_init_sample(stepper_core_t *core)
+{
+    uint32_t target = core->limit_sample_us + 1U;
+
+    schedule_event_at(core, target, (uint8_t)EV_INIT_SAMPLE);
 }
 
 static void schedule_step_rise(stepper_core_t *core, uint32_t step)
@@ -304,7 +403,8 @@ static void start_stop_decel(stepper_core_t *core, uint32_t now)
 }
 
 static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
-                          uint32_t vmax, uint32_t accel, uint8_t mode)
+                          uint32_t vmax, uint32_t accel, uint8_t mode,
+                          bool gate_first_step)
 {
     uint64_t n_acc_cap = ((uint64_t)vmax * (uint64_t)vmax) /
                          (2ULL * (uint64_t)accel);
@@ -317,6 +417,8 @@ static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
     core->move_accel = accel;
     core->profile_mode = mode;
     core->stop_requested = false;
+    core->startup_stage = 0U;
+    core->startup_home_pending = false;
 
     if ((uint64_t)dist <= (2ULL * n_acc_cap)) {
         uint64_t radicand = (4ULL * (uint64_t)dist * 1000000000000ULL) /
@@ -340,6 +442,7 @@ static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
 
     if (core->dry_run != 0U) {
         core->move_start_us = hal_time_us();
+        core->startup_stage = gate_first_step ? 1U : 0U;
         schedule_step_rise(core, 1U);
         return;
     }
@@ -350,6 +453,7 @@ static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
 
         if (desired == core->dir_level_written) {
             core->move_start_us = now;
+            core->startup_stage = gate_first_step ? 1U : 0U;
             schedule_step_rise(core, 1U);
         } else {
             uint32_t change_tick = now;
@@ -361,13 +465,24 @@ static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
                 }
             }
             if (change_tick == now) {
+                uint32_t post_write;
                 hal_dir_write(desired);
+                post_write = hal_time_us();
                 core->dir_level_written = desired;
-                core->move_start_us = now + core->dir_setup;
-                schedule_step_rise(core, 1U);
+                core->dir_post_us = post_write;
+                core->move_start_us = post_write + core->dir_setup;
+                if (gate_first_step) {
+                    core->startup_stage = 2U;
+                    schedule_event_at(core, post_write,
+                                      (uint8_t)EV_DIR_SETUP);
+                } else {
+                    schedule_step_rise(core, 1U);
+                }
             } else {
                 core->pending_dir_level = desired;
-                schedule_event_at(core, change_tick, (uint8_t)EV_DIR_THEN_STEP);
+                core->startup_stage = gate_first_step ? 2U : 0U;
+                schedule_event_at(core, change_tick,
+                                  (uint8_t)EV_DIR_THEN_STEP);
             }
         }
     }
@@ -375,15 +490,30 @@ static void begin_profile(stepper_core_t *core, int8_t dir, uint32_t dist,
 
 static void begin_homing_approach(stepper_core_t *core)
 {
-    core->limit_consec = 0U;
     begin_profile(core, core->home_dir, core->home_limit, core->home_speed,
-                  core->accel, (uint8_t)PM_HOME_APPROACH);
+                  core->accel, (uint8_t)PM_HOME_APPROACH, false);
+}
+
+static void home_start_after_filter(stepper_core_t *core)
+{
+    core->startup_home_pending = false;
+    if (limit_is_asserted(core)) {
+        if (core->home_backoff == 0U) {
+            enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
+        } else {
+            begin_profile(core, (int8_t)(-core->home_dir),
+                          core->home_backoff, core->home_speed,
+                          core->accel, (uint8_t)PM_HOME_RELEASE, false);
+        }
+    } else {
+        begin_homing_approach(core);
+    }
 }
 
 static void homing_after_pulse(stepper_core_t *core)
 {
     if (core->profile_mode == (uint8_t)PM_HOME_RELEASE) {
-        if (!hal_limit_read()) {
+        if (core->limit_deb_state == (uint8_t)LIM_INACTIVE) {
             core->profile_active = false;
             begin_homing_approach(core);
         } else if (core->move_n >= core->move_D) {
@@ -392,22 +522,14 @@ static void homing_after_pulse(stepper_core_t *core)
             schedule_step_rise(core, core->move_n + 1U);
         }
     } else if (core->profile_mode == (uint8_t)PM_HOME_APPROACH) {
-        if (hal_limit_read()) {
-            if (core->limit_consec < 255U) {
-                core->limit_consec++;
-            }
-        } else {
-            core->limit_consec = 0U;
-        }
-
-        if (core->limit_consec >= 2U) {
+        if (limit_is_asserted(core)) {
             core->profile_active = false;
             if (core->home_backoff == 0U) {
                 enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
             } else {
                 begin_profile(core, (int8_t)(-core->home_dir),
                               core->home_backoff, core->home_speed,
-                              core->accel, (uint8_t)PM_HOME_BACKOFF);
+                              core->accel, (uint8_t)PM_HOME_BACKOFF, false);
             }
         } else if (core->move_n >= core->move_D) {
             enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
@@ -416,15 +538,11 @@ static void homing_after_pulse(stepper_core_t *core)
         }
     } else if (core->profile_mode == (uint8_t)PM_HOME_BACKOFF) {
         if (core->move_n >= core->move_D) {
-            if (hal_limit_read()) {
+            if (limit_is_asserted(core)) {
                 enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
             } else {
                 core->position = 0;
-                core->profile_active = false;
-                core->homing_active = false;
-                core->state = (uint8_t)ST_IDLE;
-                core->event_kind = (uint8_t)EV_NONE;
-                core->stop_requested = false;
+                enter_idle(core);
             }
         } else {
             schedule_step_rise(core, core->move_n + 1U);
@@ -432,8 +550,16 @@ static void homing_after_pulse(stepper_core_t *core)
     }
 }
 
+static uint32_t pulse_floor_us(const stepper_core_t *core)
+{
+    return (core->pulse < 1U) ? 1U : core->pulse;
+}
+
 static void on_step_rise(stepper_core_t *core, uint32_t now)
 {
+    uint32_t write_ts = now;
+    uint32_t pulse_min;
+
     core->event_kind = (uint8_t)EV_NONE;
 
     if (core->stop_requested) {
@@ -445,9 +571,37 @@ static void on_step_rise(stepper_core_t *core, uint32_t now)
         return;
     }
 
+    if (core->startup_stage == 1U) {
+        (void)limit_filter_sample(core, now);
+        if (!limit_state_known(core)) {
+            core->startup_stage = 3U;
+            schedule_init_sample(core);
+            return;
+        }
+        core->startup_stage = 0U;
+        if ((core->profile_mode == (uint8_t)PM_NORMAL) &&
+            (core->limit_en != 0U) && limit_is_asserted(core)) {
+            enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
+            return;
+        }
+    }
+
+    if (core->dry_run == 0U) {
+        hal_step_write(true);
+        core->step_high = true;
+        write_ts = hal_time_us();
+        core->hw_last_rise_us = write_ts;
+        core->have_hw_rise = true;
+    }
+
     if (core->have_last_fall) {
-        uint32_t low_time = now - core->last_fall_us;
-        if ((low_time < core->pulse) || (low_time < 1U)) {
+        uint32_t low_time = write_ts - core->last_fall_us;
+        pulse_min = pulse_floor_us(core);
+        if ((low_time < pulse_min) || (low_time < 1U)) {
+            if ((core->dry_run == 0U) && core->step_high) {
+                hal_step_write(false);
+                core->step_high = false;
+            }
             enter_fault(core, (uint8_t)STEPPER_FAULT_PULSE_TOO_SHORT);
             return;
         }
@@ -463,31 +617,26 @@ static void on_step_rise(stepper_core_t *core, uint32_t now)
         core->state = (uint8_t)ST_HOMING;
     }
 
-    if (core->dry_run == 0U) {
-        hal_step_write(true);
-        core->step_high = true;
-        core->hw_last_rise_us = now;
-        core->have_hw_rise = true;
-    }
-
     core->position = (int32_t)((int64_t)core->position +
                                ((core->move_dir > 0) ? 1 : -1));
     core->step_count++;
     if (core->have_prev_rise) {
-        core->last_interval_us = now - core->prev_rise_us;
+        core->last_interval_us = write_ts - core->prev_rise_us;
     } else {
         core->last_interval_us = 0U;
     }
     core->have_prev_rise = true;
-    core->prev_rise_us = now;
-    core->rise_time_us = now;
+    core->prev_rise_us = write_ts;
+    core->rise_time_us = write_ts;
 
-    schedule_event_at(core, now + core->pulse, (uint8_t)EV_STEP_FALL);
+    pulse_min = pulse_floor_us(core);
+    schedule_event_at(core, write_ts + pulse_min, (uint8_t)EV_STEP_FALL);
 }
 
 static void on_step_fall(stepper_core_t *core, uint32_t now)
 {
     uint32_t high_time = now - core->rise_time_us;
+    uint32_t pulse_min = pulse_floor_us(core);
 
     core->event_kind = (uint8_t)EV_NONE;
     if (core->dry_run == 0U) {
@@ -497,10 +646,13 @@ static void on_step_fall(stepper_core_t *core, uint32_t now)
     core->last_fall_us = now;
     core->have_last_fall = true;
 
-    if ((high_time < core->pulse) || (high_time < 1U)) {
+    if ((high_time < pulse_min) || (high_time < 1U)) {
         enter_fault(core, (uint8_t)STEPPER_FAULT_PULSE_TOO_SHORT);
         return;
     }
+
+    (void)limit_filter_sample(core, now);
+
     if (core->stop_requested) {
         if (core->homing_active || !core->profile_active) {
             enter_idle(core);
@@ -516,7 +668,7 @@ static void on_step_fall(stepper_core_t *core, uint32_t now)
     if (!core->decel_active && !core->profile_active) {
         return;
     }
-    if ((core->limit_en != 0U) && hal_limit_read()) {
+    if ((core->limit_en != 0U) && limit_is_asserted(core)) {
         enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
         return;
     }
@@ -537,27 +689,133 @@ static void on_step_fall(stepper_core_t *core, uint32_t now)
 
 static void on_dir_then_step(stepper_core_t *core, uint32_t now)
 {
+    uint32_t post_write;
+
+    (void)now;
     core->event_kind = (uint8_t)EV_NONE;
     if (core->stop_requested) {
         enter_idle(core);
         return;
     }
     hal_dir_write(core->pending_dir_level);
+    post_write = hal_time_us();
     core->dir_level_written = core->pending_dir_level;
-    core->move_start_us = now + core->dir_setup;
+    core->dir_post_us = post_write;
+    core->move_start_us = post_write + core->dir_setup;
+
+    if (core->startup_stage == 2U) {
+        (void)limit_filter_sample(core, post_write);
+        if (!limit_state_known(core)) {
+            core->startup_stage = 3U;
+            schedule_init_sample(core);
+            return;
+        }
+        core->startup_stage = 0U;
+        if ((core->profile_mode == (uint8_t)PM_NORMAL) &&
+            (core->limit_en != 0U) && limit_is_asserted(core)) {
+            enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
+            return;
+        }
+    }
     schedule_step_rise(core, 1U);
+}
+
+static void on_dir_setup(stepper_core_t *core, uint32_t now)
+{
+    (void)now;
+    core->event_kind = (uint8_t)EV_NONE;
+    if (core->stop_requested) {
+        enter_idle(core);
+        return;
+    }
+    if (core->startup_stage == 2U) {
+        (void)limit_filter_sample(core, core->dir_post_us);
+        if (!limit_state_known(core)) {
+            core->startup_stage = 3U;
+            schedule_init_sample(core);
+            return;
+        }
+        core->startup_stage = 0U;
+        if ((core->profile_mode == (uint8_t)PM_NORMAL) &&
+            (core->limit_en != 0U) && limit_is_asserted(core)) {
+            enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
+            return;
+        }
+    }
+    schedule_step_rise(core, 1U);
+}
+
+static void on_init_sample(stepper_core_t *core, uint32_t now)
+{
+    core->event_kind = (uint8_t)EV_NONE;
+
+    if (core->stop_requested) {
+        if (core->homing_active || !core->profile_active) {
+            enter_idle(core);
+        } else {
+            start_stop_decel(core, now);
+        }
+        return;
+    }
+
+    if (core->startup_home_pending) {
+        (void)limit_filter_sample(core, now);
+        if (!limit_state_known(core)) {
+            schedule_init_sample(core);
+            return;
+        }
+        home_start_after_filter(core);
+        return;
+    }
+
+    if ((core->startup_stage == 1U) || (core->startup_stage == 3U)) {
+        (void)limit_filter_sample(core, now);
+        if (!limit_state_known(core)) {
+            schedule_init_sample(core);
+            return;
+        }
+        core->startup_stage = 0U;
+        if ((core->profile_mode == (uint8_t)PM_NORMAL) &&
+            (core->limit_en != 0U) && limit_is_asserted(core)) {
+            enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
+            return;
+        }
+        schedule_step_rise(core, 1U);
+    }
 }
 
 static void timer_callback(uint32_t now_us)
 {
     stepper_core_t *core = g_core;
+    int32_t lateness;
 
     if (core == NULL) {
         return;
     }
+    lateness = (int32_t)(now_us - core->event_target_us);
+    if (lateness > 0) {
+        uint32_t positive = (uint32_t)lateness;
+
+        if (positive > core->late_max) {
+            core->late_max = positive;
+        }
+        if (positive > core->late_thresh) {
+            core->faults = (uint8_t)(core->faults |
+                                     STEPPER_FAULT_LATE_CALLBACK);
+            if (core->late_count < UINT32_MAX) {
+                core->late_count++;
+            }
+        }
+    }
     switch (core->event_kind) {
     case (uint8_t)EV_DIR_THEN_STEP:
         on_dir_then_step(core, now_us);
+        break;
+    case (uint8_t)EV_DIR_SETUP:
+        on_dir_setup(core, now_us);
+        break;
+    case (uint8_t)EV_INIT_SAMPLE:
+        on_init_sample(core, now_us);
         break;
     case (uint8_t)EV_STEP_RISE:
         on_step_rise(core, now_us);
@@ -649,6 +907,8 @@ static int64_t get_param_value(const stepper_core_t *core, int id)
     case P_HOMELIMIT: return (int64_t)core->home_limit;
     case P_HOMEDIR: return (int64_t)core->home_dir;
     case P_LIMITEN: return (int64_t)core->limit_en;
+    case P_LATETHRESH: return (int64_t)core->late_thresh;
+    case P_LIMITPOL: return (int64_t)core->limit_pol;
     default: return 0;
     }
 }
@@ -747,6 +1007,21 @@ static bool set_param_value(stepper_core_t *core, int id, int64_t value)
             return false;
         }
         core->limit_en = (uint8_t)value;
+        return true;
+    case P_LATETHRESH:
+        if ((value < 0) || (value > 1000000)) {
+            return false;
+        }
+        core->late_thresh = (uint32_t)value;
+        return true;
+    case P_LIMITPOL:
+        if ((value != 0) && (value != 1)) {
+            return false;
+        }
+        if ((uint8_t)value != core->limit_pol) {
+            core->limit_pol = (uint8_t)value;
+            limit_filter_reset(core);
+        }
         return true;
     default:
         return false;
@@ -868,8 +1143,11 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         dir = (target > 0) ? (int8_t)1 : (int8_t)-1;
         dist = (target > 0) ? (uint32_t)target : (uint32_t)(-target);
         core->homing_active = false;
+        core->startup_home_pending = false;
+        limit_filter_reset(core);
+        limit_filter_seed(core, hal_time_us());
         begin_profile(core, dir, dist, core->speed, core->accel,
-                      (uint8_t)PM_NORMAL);
+                      (uint8_t)PM_NORMAL, true);
         (void)snprintf(reply, reply_size, "OK MOVE %lld", (long long)target);
         return;
     }
@@ -890,18 +1168,15 @@ void stepper_core_command(stepper_core_t *core, const char *line,
             return;
         }
         core->homing_active = true;
+        core->profile_active = false;
         core->limit_consec = 0U;
-        if (hal_limit_read()) {
-            if (core->home_backoff == 0U) {
-                enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
-            } else {
-                begin_profile(core, (int8_t)(-core->home_dir),
-                              core->home_backoff, core->home_speed,
-                              core->accel, (uint8_t)PM_HOME_RELEASE);
-            }
-        } else {
-            begin_homing_approach(core);
-        }
+        core->state = (uint8_t)ST_HOMING;
+        core->event_kind = (uint8_t)EV_NONE;
+        core->startup_stage = 0U;
+        core->startup_home_pending = true;
+        limit_filter_reset(core);
+        limit_filter_seed(core, hal_time_us());
+        schedule_init_sample(core);
         reply_text(reply, reply_size, "OK HOMING");
         return;
     }
@@ -992,11 +1267,14 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         }
         (void)snprintf(reply, reply_size,
                        "STATUS state=%s pos=%ld steps=%llu "
-                       "last_interval_us=%lu faults=0x%02x",
+                       "last_interval_us=%lu late=%lu late_max=%lu "
+                       "faults=0x%02x",
                        state_name(core->state),
                        (long)core->position,
                        (unsigned long long)core->step_count,
                        (unsigned long)core->last_interval_us,
+                       (unsigned long)core->late_count,
+                       (unsigned long)core->late_max,
                        (unsigned int)core->faults);
         return;
     }
@@ -1017,6 +1295,8 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         core->homing_active = false;
         core->stop_requested = false;
         core->event_kind = (uint8_t)EV_NONE;
+        core->startup_stage = 0U;
+        core->startup_home_pending = false;
         core->state = (uint8_t)ST_IDLE;
         reply_text(reply, reply_size, "OK");
         return;

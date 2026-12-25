@@ -5,6 +5,12 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Zero-latency reference oracle only: the reference timing model assumes exact
+ * scheduled ticks and does not model injected callback dispatch latency or
+ * modeled pin-write delay. Latency coverage lives in
+ * tests/test_latency_limit.c and the latency runs in the regression tests.
+ */
 static stepper_core_t core;
 
 static int run_set(const char *name, unsigned long value)

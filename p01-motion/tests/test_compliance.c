@@ -68,37 +68,97 @@ static int run_events(void)
     return core.state == T_IDLE;
 }
 
+/* LATETHRESH=10: injected delays 15/11/3000 are strictly above and delay 10
+   is at the threshold. Delays 15/11 flag only LATE_CALLBACK (late=1,
+   late_max=delay) and finish exactly; delay 3000 at speed 4000/PULSE 2 also
+   makes the next low gap too short, so faults combine with PULSE_TOO_SHORT. */
 static void test_late_callback(void)
 {
     reset_all();
-    (void)set_ok("SPEED", 4000);
-    (void)set_ok("ACCEL", 100000);
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
     (void)set_ok("PULSE", 2);
-    mock_hal_clear_edges();
-    (void)send_expect("MOVE 100", "OK MOVE 100", "late callback");
-    mock_hal_inject_late_us(3000U);
-    check(!run_events(), "late callback", "move did not fault");
-    check(core.state == T_FAULT, "late callback", "state not FAULT");
-    check(core.faults == STEPPER_FAULT_PULSE_TOO_SHORT, "late callback",
-          "wrong fault bits");
-    (void)send_expect("MOVE 1", "ERR FAULT", "late callback");
-    (void)send_expect("CLEARFAULT", "OK", "late callback");
-    check(core.state == T_IDLE, "late callback", "clear did not idle");
-    check(core.faults == 0U, "late callback", "clear left faults");
+    (void)send_expect("MOVE 20", "OK MOVE 20", "late callback");
+    mock_hal_inject_kind_latency_next(MOCK_CB_DIR, 15U);
+    check(run_events(), "late dir callback", "move did not finish");
+    check(core.state == T_IDLE, "late dir callback", "not IDLE");
+    check(core.faults == STEPPER_FAULT_LATE_CALLBACK,
+          "late dir callback", "wrong fault bits");
+    check(core.late_count == 1U, "late dir callback", "late count");
+    check(core.late_max == 15U, "late dir callback", "late max");
+    check(core.position == 20, "late dir callback", "wrong position");
+    check(core.step_count == 20U, "late dir callback", "wrong steps");
+    (void)send_expect("CLEARFAULT", "OK", "late dir callback");
+    check(core.faults == 0U, "late dir callback", "clear left faults");
+    check(core.late_count == 1U, "late dir callback", "clear changed late");
+    check(core.late_max == 15U, "late dir callback", "clear changed late max");
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)send_expect("MOVE 20", "OK MOVE 20", "late callback");
+    mock_hal_inject_kind_latency_next(MOCK_CB_STEP_RISE, 11U);
+    check(run_events(), "late step rise", "move did not finish");
+    check(core.state == T_IDLE, "late step rise", "not IDLE");
+    check(core.faults == STEPPER_FAULT_LATE_CALLBACK,
+          "late step rise", "wrong fault bits");
+    check(core.late_count == 1U, "late step rise", "late count");
+    check(core.late_max == 11U, "late step rise", "late max");
+    check(core.position == 20, "late step rise", "wrong position");
+    check(core.step_count == 20U, "late step rise", "wrong steps");
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)send_expect("MOVE 20", "OK MOVE 20", "late callback");
+    mock_hal_inject_kind_latency_next(MOCK_CB_STEP_FALL, 11U);
+    check(run_events(), "late step fall", "move did not finish");
+    check(core.state == T_IDLE, "late step fall", "not IDLE");
+    check(core.faults == STEPPER_FAULT_LATE_CALLBACK,
+          "late step fall", "wrong fault bits");
+    check(core.late_count == 1U, "late step fall", "late count");
+    check(core.late_max == 11U, "late step fall", "late max");
+    check(core.position == 20, "late step fall", "wrong position");
+    check(core.step_count == 20U, "late step fall", "wrong steps");
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)send_expect("MOVE 20", "OK MOVE 20", "late callback");
+    mock_hal_inject_kind_latency_next(MOCK_CB_STEP_RISE, 10U);
+    check(run_events(), "late threshold equal", "move did not finish");
+    check(core.faults == 0U, "late threshold equal", "flagged equal");
+    check(core.late_count == 0U, "late threshold equal", "late count");
+    check(core.late_max == 10U, "late threshold equal", "late max");
 
     reset_all();
     (void)set_ok("SPEED", 4000);
     (void)set_ok("ACCEL", 100000);
     (void)set_ok("PULSE", 2);
-    (void)send_expect("MOVE 100", "OK MOVE 100", "late fall callback");
-    mock_hal_advance_next();
-    mock_hal_inject_late_us(2000U);
-    check(!run_events(), "late fall callback", "move did not fault");
-    check(core.state == T_FAULT, "late fall callback", "state not FAULT");
-    check(core.faults == STEPPER_FAULT_PULSE_TOO_SHORT,
-          "late fall callback", "wrong fault bits");
-    check(mock_hal_step_rise_count() == 1U, "late fall callback",
-          "step emitted after fault");
+    (void)send_expect("MOVE 100", "OK MOVE 100", "late real violation");
+    mock_hal_inject_kind_latency_next(MOCK_CB_STEP_RISE, 3000U);
+    check(!run_events(), "late real violation", "move did not fault");
+    check(core.state == T_FAULT, "late real violation", "state not FAULT");
+    check((core.faults & (STEPPER_FAULT_LATE_CALLBACK |
+                          STEPPER_FAULT_PULSE_TOO_SHORT)) ==
+              (STEPPER_FAULT_LATE_CALLBACK | STEPPER_FAULT_PULSE_TOO_SHORT),
+          "late real violation", "missing combined fault bits");
+    check(core.late_count == 1U, "late real violation", "late count");
+    check(core.late_max == 3000U, "late real violation", "late max");
+    (void)send_expect("MOVE 1", "ERR FAULT", "late real violation");
+    (void)send_expect("CLEARFAULT", "OK", "late real violation");
+    check(core.state == T_IDLE, "late real violation", "clear did not idle");
+    check(core.late_count == 1U, "late real violation",
+          "clear changed late count");
+    check(core.late_max == 3000U, "late real violation",
+          "clear changed late max");
+    (void)send_expect("RESET", "OK RESET", "late real violation");
+    check(core.late_count == 0U, "late real violation", "reset left late");
+    check(core.late_max == 0U, "late real violation", "reset left late max");
+    (void)send_expect("GET PULSE", "OK PULSE 10", "late real violation");
 }
 
 static void test_limit_hit(void)
@@ -207,7 +267,7 @@ static void test_reset_microstep(void)
     check(mock_hal_microstep() == 16U, "reset", "microstep not default");
     (void)send_expect("GET SPEED", "OK SPEED 200", "reset");
     (void)send_expect("GET ACCEL", "OK ACCEL 400", "reset");
-    (void)send_expect("GET PULSE", "OK PULSE 2", "reset");
+    (void)send_expect("GET PULSE", "OK PULSE 10", "reset");
     (void)send_expect("GET DIRSETUP", "OK DIRSETUP 2", "reset");
     (void)send_expect("GET DIRHOLD", "OK DIRHOLD 2", "reset");
     (void)send_expect("GET DIRINV", "OK DIRINV 0", "reset");

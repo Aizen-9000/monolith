@@ -119,7 +119,17 @@ int main(void)
         int ok = (v == -1) || (v == 1);
         reset_all();
         expect_set("HOMEDIR", (long long)v, ok, ok ? (long long)v : -1LL);
+        reset_all();
+        ok = (v == 0) || (v == 1);
+        expect_set("LIMITPOL", (long long)v, ok, ok ? (long long)v : 0LL);
     }
+    reset_all();
+    expect_set("LATETHRESH", -1, 0, 10);
+    expect_set("LATETHRESH", 0, 1, 0);
+    expect_set("LATETHRESH", 1, 1, 1);
+    expect_set("LATETHRESH", 10, 1, 10);
+    expect_set("LATETHRESH", 1000000, 1, 1000000);
+    expect_set("LATETHRESH", 1000001, 0, 1000000);
 
     printf("param_matrix checks=%d failures=%d\n", checks, failures);
     return (failures == 0) ? 0 : 1;

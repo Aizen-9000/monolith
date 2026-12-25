@@ -206,6 +206,80 @@ static void run_case(uint32_t speed, uint32_t accel, uint32_t dist)
     }
 }
 
+
+static void run_latency_case(uint32_t delay)
+{
+    char line[96];
+    char expected[96];
+    uint64_t guard = 0U;
+    int late = (delay > 10U) ? 1 : 0;
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)set_ok("DIRSETUP", 1);
+    (void)set_ok("DIRHOLD", 1);
+    (void)set_ok("DIRINV", 1);
+    mock_hal_clear_edges();
+    mock_hal_inject_kind_latency_every(MOCK_CB_STEP_RISE, delay);
+    (void)snprintf(line, sizeof(line), "MOVE %lu", 100000UL);
+    (void)snprintf(expected, sizeof(expected), "OK MOVE %lu", 100000UL);
+    (void)send_expect(line, expected);
+    while ((core.state == 1U || core.state == 2U || core.state == 3U ||
+            core.state == 4U) && (core.state != (uint8_t)TEST_CRUISE) &&
+           mock_hal_has_pending() && (guard < 2000000ULL)) {
+        mock_hal_advance_next();
+        guard++;
+    }
+    checks++;
+    if (core.state != (uint8_t)TEST_CRUISE) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu did not reach cruise\n",
+               (unsigned long)delay);
+        return;
+    }
+    (void)send_expect("STOP", "OK STOPPING");
+    checks++;
+    if (!run_until_idle()) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu did not idle\n",
+               (unsigned long)delay);
+        return;
+    }
+    checks++;
+    if (core.faults !=
+        (uint8_t)(late ? STEPPER_FAULT_LATE_CALLBACK : 0U)) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu faults=0x%02x\n",
+               (unsigned long)delay, (unsigned int)core.faults);
+    }
+    /* Cruise starts at n=51 (n_acc cap=50). With v0=1000 and a=10000,
+       decel distance is 1000^2/(2*10000)=50, so exact total steps and
+       position are 51+50=101 for both below/above-threshold rise latency. */
+    checks++;
+    if (core.position != 101) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu position=%ld\n",
+               (unsigned long)delay, (long)core.position);
+    }
+    checks++;
+    if (core.step_count != 101U) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu steps=%llu\n",
+               (unsigned long)delay, (unsigned long long)core.step_count);
+    }
+    checks++;
+    if ((core.late_count !=
+         (uint32_t)(late ? core.step_count : 0U)) ||
+        (core.late_max != delay)) {
+        failures++;
+        printf("FAIL [stop_decel latency] delay=%lu late=%lu max=%lu\n",
+               (unsigned long)delay, (unsigned long)core.late_count,
+               (unsigned long)core.late_max);
+    }
+}
+
 int main(void)
 {
     static const struct {
@@ -224,6 +298,8 @@ int main(void)
     for (i = 0U; i < (sizeof(cases) / sizeof(cases[0])); ++i) {
         run_case(cases[i].speed, cases[i].accel, 100000U);
     }
+    run_latency_case(5U);
+    run_latency_case(11U);
     printf("stop_decel checks=%d failures=%d\n", checks, failures);
     return (failures == 0) ? 0 : 1;
 }

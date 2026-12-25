@@ -151,6 +151,93 @@ static int homing_success(uint32_t i, int64_t *ref_pos, uint64_t *ref_steps)
     return 1;
 }
 
+
+static int run_latency_cases(void)
+{
+    static const uint8_t kinds[] = {
+        MOCK_CB_DIR, MOCK_CB_STEP_RISE, MOCK_CB_STEP_FALL
+    };
+    static const int targets[] = {
+        1, -7, 20, -100, 5, 3, -2, 50, -1, 9, 12, -25
+    };
+    static const char *const setup[] = {
+        "SET SPEED 1000", "SET ACCEL 10000", "SET PULSE 2",
+        "SET DIRSETUP 1", "SET DIRHOLD 1", "SET LIMITEN 1"
+    };
+    char reply[128];
+    int64_t ref_pos = 0;
+    uint64_t ref_steps = 0U;
+    int local_failures = 0;
+    size_t i;
+
+    mock_hal_reset();
+    stepper_core_init(&core);
+    mock_hal_set_record(false);
+    for (i = 0U; i < (sizeof(setup) / sizeof(setup[0])); ++i) {
+        stepper_core_command(&core, setup[i], reply, sizeof(reply));
+        if (strncmp(reply, "OK ", 3U) != 0) {
+            printf("FAIL [latency setup] cmd='%s' got='%s'\n", setup[i],
+                   reply);
+            return 1;
+        }
+    }
+
+    for (i = 0U; i < (sizeof(targets) / sizeof(targets[0])); ++i) {
+        char line[64];
+        char expected[64];
+        uint32_t delay = ((i & 1U) == 0U) ? 5U : 11U;
+        uint8_t kind = kinds[i % 3U];
+        int target = targets[i];
+        int magnitude = (target < 0) ? -target : target;
+        uint64_t r0 = mock_hal_step_rise_count();
+
+        mock_hal_clear_latencies();
+        if ((i % 4U) == 0U) {
+            mock_hal_inject_kind_latency_every(kind, delay);
+        } else {
+            mock_hal_inject_kind_latency_next(kind, delay);
+        }
+        (void)snprintf(line, sizeof(line), "MOVE %d", target);
+        (void)snprintf(expected, sizeof(expected), "OK MOVE %d", target);
+        stepper_core_command(&core, line, reply, sizeof(reply));
+        if (strcmp(reply, expected) != 0) {
+            printf("FAIL [latency move] cmd='%s' got='%s'\n", line, reply);
+            local_failures++;
+            break;
+        }
+        if (!run_until_idle()) {
+            printf("FAIL [latency move] cmd='%s' stuck state=%u faults=0x%02x\n",
+                   line, (unsigned int)core.state, (unsigned int)core.faults);
+            local_failures++;
+            break;
+        }
+        if ((mock_hal_step_rise_count() - r0) != (uint64_t)magnitude) {
+            printf("FAIL [latency move] cmd='%s' wrong rise count\n", line);
+            local_failures++;
+            break;
+        }
+        if ((core.faults & (STEPPER_FAULT_LIMIT_HIT |
+                            STEPPER_FAULT_PULSE_TOO_SHORT |
+                            STEPPER_FAULT_HOMING_FAILED)) != 0U) {
+            printf("FAIL [latency move] cmd='%s' blocking faults=0x%02x\n",
+                   line, (unsigned int)core.faults);
+            local_failures++;
+            break;
+        }
+        ref_pos += target;
+        ref_steps += (uint64_t)magnitude;
+        if ((core.position != (int32_t)ref_pos) ||
+            (core.step_count != ref_steps)) {
+            printf("FAIL [latency move] cmd='%s' position or steps mismatch\n",
+                   line);
+            local_failures++;
+            break;
+        }
+    }
+    mock_hal_clear_latencies();
+    return local_failures;
+}
+
 int main(void)
 {
     static const long long microsteps[] = {1, 2, 4, 8, 16};
@@ -165,6 +252,7 @@ int main(void)
     uint64_t stop_commands = 0U;
     uint64_t home_success = 0U;
     uint64_t home_failure = 0U;
+    uint64_t golden_steps;
     uint32_t i;
 
     mock_hal_reset();
@@ -333,9 +421,16 @@ int main(void)
     if (core.step_count != 5554518ULL) {
         fail("final", i, "golden step total");
     }
-    if (mock_hal_now_us64() != 13816216803ULL) {
+    /* Ten HOME commands (5 success, 5 failure) each seed the filter and take
+       one distinct second sample at t+1 us before homing starts, shifting the
+       final tick by 10*1=10 us: 13816216803+10=13816216813. Moves accept their
+       scheduled rise sample without shifting, and homing step counts stay
+       151/70000, so steps remain 5554518. */
+    if (mock_hal_now_us64() != 13816216813ULL) {
         fail("final", i, "golden tick total");
     }
+    golden_steps = core.step_count;
+    failures += run_latency_cases();
     printf("position_stress commands=%lu moves=%llu zero=%llu rejected=%llu "
            "stops=%llu home_ok=%llu home_fail=%llu steps=%llu "
            "failures=%d\n",
@@ -344,6 +439,6 @@ int main(void)
            (unsigned long long)stop_commands,
            (unsigned long long)home_success,
            (unsigned long long)home_failure,
-           (unsigned long long)core.step_count, failures);
+           (unsigned long long)golden_steps, failures);
     return (failures == 0) ? 0 : 1;
 }

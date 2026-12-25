@@ -9,6 +9,7 @@
 #define STEPPER_FAULT_LIMIT_HIT 0x02U
 #define STEPPER_FAULT_PULSE_TOO_SHORT 0x04U
 #define STEPPER_FAULT_HOMING_FAILED 0x08U
+#define STEPPER_FAULT_LATE_CALLBACK 0x10U
 
 typedef struct stepper_core {
     uint32_t speed;
@@ -24,10 +25,14 @@ typedef struct stepper_core {
     uint32_t home_limit;
     int8_t home_dir;
     uint8_t limit_en;
+    uint32_t late_thresh;
+    uint8_t limit_pol;
 
     int32_t position;
     uint64_t step_count;
     uint32_t last_interval_us;
+    uint32_t late_count;
+    uint32_t late_max;
     uint8_t faults;
     uint8_t state;
 
@@ -40,6 +45,8 @@ typedef struct stepper_core {
     bool dir_level_written;
     bool step_high;
     uint32_t rise_time_us;
+    uint32_t event_target_us;
+    uint32_t dir_post_us;
 
     bool profile_active;
     bool decel_active;
@@ -66,6 +73,13 @@ typedef struct stepper_core {
     bool homing_active;
     uint8_t homing_phase;
     uint8_t limit_consec;
+
+    uint8_t startup_stage;
+    bool startup_home_pending;
+    uint8_t limit_deb_state;
+    uint8_t limit_sample_state;
+    bool have_limit_sample;
+    uint32_t limit_sample_us;
 } stepper_core_t;
 
 void stepper_core_init(stepper_core_t *core);

@@ -93,7 +93,7 @@ int main(void)
     }
     (void)snprintf(expected, sizeof(expected),
                    "STATUS state=IDLE pos=3 steps=3 last_interval_us=%lu "
-                   "faults=0x00", (unsigned long)core.last_interval_us);
+                   "late=0 late_max=0 faults=0x00", (unsigned long)core.last_interval_us);
     stepper_core_command(&core, "STATUS", reply, sizeof(reply));
     check(strcmp(reply, expected) == 0, "STATUS exact format");
 
@@ -108,7 +108,7 @@ int main(void)
     stepper_core_command(&core, "STATUS", reply, sizeof(reply));
     (void)snprintf(expected, sizeof(expected),
                    "STATUS state=IDLE pos=3 steps=3 last_interval_us=%lu "
-                   "faults=0x01", (unsigned long)core.last_interval_us);
+                   "late=0 late_max=0 faults=0x01", (unsigned long)core.last_interval_us);
     check(strcmp(reply, expected) == 0, "STATUS fault hex format");
     command("CLEARFAULT", "OK");
     check(core.faults == 0U, "CLEARFAULT clears informational fault");
@@ -127,7 +127,7 @@ int main(void)
     command("get speed", "OK SPEED 1000");
     command("GET\tSPEED", "OK SPEED 1000");
     command("StAtUs", "STATUS state=IDLE pos=0 steps=0 "
-            "last_interval_us=0 faults=0x00");
+            "last_interval_us=0 late=0 late_max=0 faults=0x00");
     command("MOVE", "ERR SYNTAX");
     command("MOVE 1 2", "ERR SYNTAX");
     command("SET SPEED", "ERR SYNTAX");

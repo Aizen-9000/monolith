@@ -675,7 +675,10 @@ static void test_homing_failures(void)
     (void)set_ok("HOMEBACKOFF", 0);
     mock_hal_set_limit(true);
     (void)send_expect("HOME", "OK HOMING", "homing failure");
-    check(core.state == TEST_FAULT, "homing failure", "zero backoff not FAULT");
+    check(core.state == TEST_HOMING, "homing failure",
+          "zero backoff not waiting for debounce");
+    check(run_events() == TEST_FAULT, "homing failure",
+          "zero backoff not FAULT");
     check(core.faults == STEPPER_FAULT_HOMING_FAILED, "homing failure",
           "zero backoff wrong faults");
     check_i64(core.position == 0, "homing failure", "zero backoff position",
@@ -786,7 +789,7 @@ static long long default_value(const char *name)
 {
     if (strcmp(name, "SPEED") == 0) return 200;
     if (strcmp(name, "ACCEL") == 0) return 400;
-    if (strcmp(name, "PULSE") == 0) return 2;
+    if (strcmp(name, "PULSE") == 0) return 10;
     if (strcmp(name, "DIRSETUP") == 0) return 2;
     if (strcmp(name, "DIRHOLD") == 0) return 2;
     if (strcmp(name, "DIRINV") == 0) return 0;
@@ -797,6 +800,8 @@ static long long default_value(const char *name)
     if (strcmp(name, "HOMELIMIT") == 0) return 100000;
     if (strcmp(name, "HOMEDIR") == 0) return -1;
     if (strcmp(name, "LIMITEN") == 0) return 1;
+    if (strcmp(name, "LATETHRESH") == 0) return 10;
+    if (strcmp(name, "LIMITPOL") == 0) return 0;
     return 0;
 }
 
@@ -819,7 +824,9 @@ static void test_param_rejection(void)
         {"HOMEBACKOFF", 0, 100000},
         {"HOMELIMIT", 70000, 1000000},
         {"HOMEDIR", -1, 1},
-        {"LIMITEN", 0, 1}
+        {"LIMITEN", 0, 1},
+        {"LATETHRESH", 0, 1000000},
+        {"LIMITPOL", 0, 1}
     };
     size_t i;
     char line[96];
@@ -834,7 +841,8 @@ static void test_param_rejection(void)
         {"DIRINV", -1}, {"DIRINV", 2},
         {"DRYRUN", -1}, {"DRYRUN", 2},
         {"HOMEDIR", 0}, {"HOMEDIR", 2}, {"HOMEDIR", -2},
-        {"LIMITEN", -1}, {"LIMITEN", 2}
+        {"LIMITEN", -1}, {"LIMITEN", 2},
+        {"LIMITPOL", -1}, {"LIMITPOL", 2}
     };
     static const char *const bad_numbers[] = {
         "abc", "12x", "+", "-", "1.5", "9223372036854775808",
@@ -893,7 +901,7 @@ static void test_param_rejection(void)
     reset_all();
     (void)set_ok("SPEED", 4000);
     (void)send_expect("SET PULSE 1000", "ERR RANGE PULSE", "param reject");
-    (void)get_expect("PULSE", 2, "param reject");
+    (void)get_expect("PULSE", 10, "param reject");
 
     reset_all();
     (void)set_ok("PULSE", 1000);
@@ -909,7 +917,7 @@ static void test_param_rejection(void)
     reset_all();
     (void)set_ok("HOMESPEED", 1000);
     (void)send_expect("SET PULSE 1000", "ERR RANGE PULSE", "param reject");
-    (void)get_expect("PULSE", 2, "param reject");
+    (void)get_expect("PULSE", 10, "param reject");
 
     reset_all();
     (void)send_expect("SET BOGUS 1", "ERR UNKNOWN", "param reject");

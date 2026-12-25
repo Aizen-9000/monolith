@@ -56,14 +56,20 @@ MUTATIONS: Tuple[Mutation, ...] = (
         (
             Replacement(
                 "src/stepper_core.c",
-                "if ((low_time < core->pulse) || (low_time < 1U)) {",
-                "if ((low_time < core->pulse) || (low_time < 0U)) {",
+                "    return (core->pulse < 1U) ? 1U : core->pulse;",
+                "    return core->pulse;",
                 1,
             ),
             Replacement(
                 "src/stepper_core.c",
-                "if ((high_time < core->pulse) || (high_time < 1U)) {",
-                "if ((high_time < core->pulse) || (high_time < 0U)) {",
+                "if ((low_time < pulse_min) || (low_time < 1U)) {",
+                "if (low_time < pulse_min) {",
+                1,
+            ),
+            Replacement(
+                "src/stepper_core.c",
+                "if ((high_time < pulse_min) || (high_time < 1U)) {",
+                "if (high_time < pulse_min) {",
                 1,
             ),
         ),
@@ -73,8 +79,8 @@ MUTATIONS: Tuple[Mutation, ...] = (
         (
             Replacement(
                 "src/stepper_core.c",
-                "core->move_start_us = now + core->dir_setup;",
-                "core->move_start_us = now;",
+                "core->move_start_us = post_write + core->dir_setup;",
+                "core->move_start_us = post_write;",
                 2,
             ),
         ),
@@ -169,10 +175,10 @@ MUTATIONS: Tuple[Mutation, ...] = (
                 "src/stepper_core.c",
                 """                begin_profile(core, (int8_t)(-core->home_dir),
                               core->home_backoff, core->home_speed,
-                              core->accel, (uint8_t)PM_HOME_BACKOFF);""",
+                              core->accel, (uint8_t)PM_HOME_BACKOFF, false);""",
                 """                begin_profile(core, (int8_t)(-core->home_dir),
                               1U, core->home_speed,
-                              core->accel, (uint8_t)PM_HOME_BACKOFF);""",
+                              core->accel, (uint8_t)PM_HOME_BACKOFF, false);""",
                 1,
             ),
         ),
@@ -182,7 +188,7 @@ MUTATIONS: Tuple[Mutation, ...] = (
         (
             Replacement(
                 "src/stepper_core.c",
-                """    if ((core->limit_en != 0U) && hal_limit_read()) {
+                """    if ((core->limit_en != 0U) && limit_is_asserted(core)) {
         enter_fault(core, (uint8_t)STEPPER_FAULT_LIMIT_HIT);
         return;
     }
@@ -227,9 +233,9 @@ MUTATIONS: Tuple[Mutation, ...] = (
             Replacement(
                 "src/stepper_core.c",
                 """        begin_profile(core, dir, dist, core->speed, core->accel,
-                      (uint8_t)PM_NORMAL);""",
+                      (uint8_t)PM_NORMAL, true);""",
                 """        begin_profile(core, dir, dist, 200U, core->accel,
-                      (uint8_t)PM_NORMAL);""",
+                      (uint8_t)PM_NORMAL, true);""",
                 1,
             ),
         ),

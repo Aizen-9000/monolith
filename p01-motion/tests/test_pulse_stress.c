@@ -111,6 +111,8 @@ int main(void)
     int64_t ref_pos = 0;
     uint64_t ref_steps = 0U;
     uint32_t i;
+    uint64_t golden_steps;
+    uint64_t golden_moves;
     int failures = 0;
 
     mock_hal_reset();
@@ -225,9 +227,89 @@ int main(void)
         }
     }
 
+    golden_steps = core.step_count;
+    golden_moves = (uint64_t)i;
+    if (failures == 0) {
+        static const uint8_t lat_kinds[] = {
+            MOCK_CB_DIR, MOCK_CB_STEP_RISE, MOCK_CB_STEP_FALL
+        };
+        static const uint32_t lat_delays[] = {5U, 10U, 11U, 100U};
+        int64_t lat_pos = core.position;
+        uint64_t lat_steps = core.step_count;
+        size_t k;
+        size_t d;
+
+        (void)stepper_core_command(&core, "SET SPEED 1000",
+                                   (char[32]){0}, 32U);
+        (void)stepper_core_command(&core, "SET ACCEL 10000",
+                                   (char[32]){0}, 32U);
+        (void)stepper_core_command(&core, "SET PULSE 1",
+                                   (char[32]){0}, 32U);
+        (void)stepper_core_command(&core, "SET DIRSETUP 1",
+                                   (char[32]){0}, 32U);
+        (void)stepper_core_command(&core, "SET DIRHOLD 1",
+                                   (char[32]){0}, 32U);
+        for (k = 0U; (k < 3U) && (failures == 0); ++k) {
+            for (d = 0U; (d < 4U) && (failures == 0); ++d) {
+                char line[64];
+                char expected[64];
+                char reply[128];
+                int magnitude = 1 + (int)((k * 4U + d) % 5U);
+                int target = (((k + d) % 2U) == 0U) ? magnitude : -magnitude;
+                uint64_t rise_before = mock_hal_step_rise_count();
+
+                mock_hal_clear_latencies();
+                mock_hal_inject_kind_latency_next(lat_kinds[k],
+                                                  lat_delays[d]);
+                (void)snprintf(line, sizeof(line), "MOVE %d", target);
+                (void)snprintf(expected, sizeof(expected), "OK MOVE %d",
+                               target);
+                stepper_core_command(&core, line, reply, sizeof(reply));
+                if (strcmp(reply, expected) != 0) {
+                    printf("latency move rejected kind=%lu delay=%lu got=%s\n",
+                           (unsigned long)lat_kinds[k],
+                           (unsigned long)lat_delays[d], reply);
+                    failures++;
+                    break;
+                }
+                if (!run_until_idle()) {
+                    printf("latency move stuck kind=%lu delay=%lu state=%u\n",
+                           (unsigned long)lat_kinds[k],
+                           (unsigned long)lat_delays[d],
+                           (unsigned int)core.state);
+                    failures++;
+                    break;
+                }
+                if ((mock_hal_step_rise_count() - rise_before) !=
+                    (uint64_t)magnitude) {
+                    printf("latency move rise count kind=%lu delay=%lu\n",
+                           (unsigned long)lat_kinds[k],
+                           (unsigned long)lat_delays[d]);
+                    failures++;
+                    break;
+                }
+                lat_pos += target;
+                lat_steps += (uint64_t)magnitude;
+                scan_and_clear_edges();
+                if (total_violations != 0U) {
+                    failures++;
+                    break;
+                }
+                if ((core.position != (int32_t)lat_pos) ||
+                    (core.step_count != lat_steps)) {
+                    printf("latency move state mismatch kind=%lu delay=%lu\n",
+                           (unsigned long)lat_kinds[k],
+                           (unsigned long)lat_delays[d]);
+                    failures++;
+                    break;
+                }
+            }
+        }
+        mock_hal_clear_latencies();
+    }
     printf("pulse_stress moves=%lu steps=%llu violations=%llu "
            "failures=%d\n",
-           (unsigned long)i, (unsigned long long)core.step_count,
+           (unsigned long)golden_moves, (unsigned long long)golden_steps,
            (unsigned long long)total_violations, failures);
     return (failures == 0 && total_violations == 0U) ? 0 : 1;
 }
