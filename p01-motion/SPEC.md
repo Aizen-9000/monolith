@@ -6,7 +6,7 @@
 | Language | C99 |
 | Target | RP2040 (ARM Cortex-M0+, no floating-point unit) |
 | Motor driver | Allegro A4988 |
-| Document status | Specification only. No implementation is defined here. |
+| Document status | Implemented and verified; see Section 8. |
 
 Normative words such as MUST, MUST NOT, SHOULD, and MAY are used in the usual
 RFC 2119 sense.
