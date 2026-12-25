@@ -34,9 +34,9 @@ this interface may read or write GPIO, timer, or A4988 registers directly.
 | --- | --- |
 | `hal_step_write(bool level)` | Set the STEP pin to the requested logic level. |
 | `hal_dir_write(bool level)` | Set the DIR pin to the requested logic level. |
-| `hal_limit_read(void)` | Return non-zero when the limit switch is asserted. |
+| `hal_limit_read(void)` | Return the raw electrical level(s) of the limit input channel(s): bit `i` is `1` when physical channel `i` is electrically high and `0` when low. The core applies `LIMITPOL`; the HAL MUST NOT apply polarity. |
 | `hal_time_us(void)` | Return a free-running unsigned 32-bit microsecond timer. |
-| `hal_schedule_us(uint32_t delay_us, void (*callback)(uint32_t now_us))` | Schedule a one-shot callback for the timer tick `now_us + delay_us`. If that tick has already passed, invoke as soon as possible. Scheduling a new event replaces any pending event. |
+| `hal_schedule_us(uint32_t delay_us, void (*callback)(uint32_t now_us))` | Schedule a one-shot callback for the timer tick `now_us + delay_us`. If that tick has already passed, invoke as soon as possible. Scheduling a new event replaces any pending event. The callback argument is the actual dispatch time. |
 | `hal_cancel_schedule(void)` | Cancel the pending one-shot callback, if any. |
 | `hal_microstep_write(uint8_t microsteps)` | Set MS1, MS2, and MS3 for 1, 2, 4, 8, or 16 microsteps per full step. |
 
@@ -48,17 +48,44 @@ The hardware abstraction layer (HAL) contract is:
 - Scheduling an integer delay of `N` microseconds targets timer tick
   `now_us + N`. The HAL MUST schedule that tick, not merely "not before" it.
   A callback may still run later if interrupts are delayed; that latency is
-  jitter, not timer rounding, and is outside the deterministic timing model.
+  reported according to Section 2.4 and is deterministic only when injected by
+  the mock HAL.
 - A scheduled callback is one-shot. The core must schedule the next event from
-  inside the callback or from a later command.
+  inside the callback or from a later command. Callback lateness is measured
+  against the scheduled target; see Section 2.4.
 - The core never busy-waits. STEP pulses and subsequent step events are driven
   by scheduled callbacks.
 - `hal_step_write` and `hal_dir_write` are the only motion outputs. The core
   itself decides pulse polarity and pulse duration.
 - The HAL MUST NOT change STEP or DIR on its own.
-- Callback execution time is outside the core's control. The core treats late
-  callbacks as timing overruns and reports the pulse-too-short fault when a
-  minimum pulse or minimum interval cannot be honoured.
+- Callback execution time is outside the core's control. A late callback is
+  reported and counted as specified in Section 2.4; only a real pulse-width,
+  minimum-interval, or DIR setup/hold violation sets the blocking
+  `PULSE_TOO_SHORT` fault.
+
+When an output is written, the pin-write order is normative:
+
+- **STEP rising edge.** The core MUST write STEP high first with
+  `hal_step_write(true)`, then read `t = hal_time_us()`. That post-write
+  timestamp is the pulse origin and the timestamp used to schedule the STEP
+  falling edge at `t + max(PULSE, 1)`. The rising-edge write is the counted
+  edge; the profile target tick still controls when the rising callback is
+  scheduled.
+- **DIR write.** The core MUST write DIR first with `hal_dir_write(level)`,
+  then read `t = hal_time_us()`. That post-write timestamp is the origin for
+  the `DIRSETUP` delay and for scheduling the first STEP rising edge of the
+  move.
+- **STEP falling edge.** The core writes STEP low immediately with
+  `hal_step_write(false)` and needs no post-write timestamp to schedule an
+  event.
+
+The post-write timestamp is used for pulse-width and DIR setup/hold
+measurement and for scheduling the next event. It is **not** used as the
+callback dispatch time for lateness; lateness uses the dispatch time at
+callback entry before any pin write (Section 2.4). Profile times `T(n)` in
+Section 2.2 remain the scheduled times. With zero injected callback latency
+and zero modeled pin-write delay, the existing zero-latency timing results do
+not change.
 
 All logic above the HAL is hardware-independent C99. It contains no target
 register access, no operating-system calls, and no dynamic memory allocation.
@@ -111,6 +138,15 @@ interval to the previous scheduled tick. The effective interval between
 consecutive rising edges is therefore
 `round(T(n) * 1e6) - round(T(n-1) * 1e6)`.
 
+The target ticks `T(n)` remain the **scheduled** times even when a callback is
+late. After a DIR write, the origin for the first scheduled STEP rising edge is
+the DIR post-write timestamp plus `DIRSETUP` (Section 1). After a STEP rising
+write, the STEP falling edge is scheduled from the STEP post-write timestamp
+plus `max(PULSE, 1)`. The next STEP rising edge remains scheduled from the
+profile target `T(n+1)`, not from an accumulated rounded interval. With zero
+injected latency and zero modeled write delay, these rules reproduce the
+existing timing results.
+
 `T(n)` is evaluated with a 64-bit restoring (digit-by-digit) integer square
 root that produces a Q16.16 microsecond result directly. The implementation
 MUST NOT form `radicand << 32` in 64-bit arithmetic; the fractional bits are
@@ -132,7 +168,7 @@ Section 8 is the required evidence to replace them with measured values.
 | --- | ---: | ---: | --- |
 | ISQRT and Q16.16 representation | <= 1 LSB = 0.000015 us | <= 2 LSB = 0.000031 us | Analytic |
 | Rounding absolute edge time to the 1 us timer tick | +/- 0.5 us | +/- 1.0 us | Analytic; includes the RP2040 1 us timer tick rounding. An interval is the difference of two edge times. |
-| Exact-tick HAL scheduling | 0 | 0 | Required by Section 1. Late callbacks are interrupt jitter and are untested until hardware exists. |
+| Exact-tick HAL scheduling | 0 | 0 | Required by Section 1. Zero-latency baseline. Deterministic latency injection is tested under the `LATETHRESH` rules; real interrupt jitter remains untested until hardware exists. |
 | **Deterministic worst case** | **<= 0.51 us** | **<= 1.01 us** | Analytic sum |
 
 The rounding term is the Pico 1 microsecond timer quantization: each scheduled
@@ -150,15 +186,58 @@ independently for each edge, the per-edge error range would become -0.5 to
 +1.5 microseconds and the per-interval bound would become about 2.0
 microseconds (0.8 percent at 250 microseconds). That still meets the 1 percent
 limit at the maximum rate, but with little margin. The exact-tick contract is
-retained to keep the bound at 1.01 microseconds. A HAL that can be later than
-one tick, or interrupt latency and USB traffic, can exceed 1 percent and is
-untested until hardware exists.
+retained to keep the bound at 1.01 microseconds with zero injected callback
+latency and zero modeled write delay. A HAL that can be later than one tick, or
+real interrupt latency and USB traffic, can exceed 1 percent and is untested in
+hardware. The mock HAL injects deterministic callback latency to verify
+`LATE_CALLBACK`, `late`, `late_max`, and pulse-width safety (Section 8,
+criteria 10 and 11); injected latency is not a substitute for hardware timing
+measurement.
 
 Maximum step rate and relative error: the maximum allowed rate is 4000 steps/s
 (Section 6.1), giving a shortest ideal interval of 250 microseconds. The
 analytic per-interval relative error there is at most 1.01 / 250 = **0.404
 percent**, below 1 percent. At 100 steps/s (10,000 microseconds) it is at most
 0.0101 percent.
+
+### 2.4 Callback lateness
+
+For every callback invoked by the timer, the **dispatch time** is the time at
+callback entry before any pin write. The **scheduled target** is the tick
+passed to `hal_schedule_us`. Define signed lateness as
+`(int32_t)(actual_dispatch_time_us - scheduled_target_us)`, using modulo-2^32
+arithmetic. Negative lateness means early and is not late.
+
+A callback is late when its lateness is **strictly greater** than the configured
+`LATETHRESH` in microseconds. Lateness equal to `LATETHRESH` is not late.
+`LATETHRESH = 0` flags any positive lateness.
+
+Every late callback:
+
+- sets `LATE_CALLBACK` (`0x10`),
+- increments the 32-bit `late` counter, saturating at `UINT32_MAX`, and
+- updates `late_max` with the largest positive lateness observed.
+
+`late_max` is an unsigned 32-bit value in microseconds, initialized to `0` at
+reset. It tracks the largest positive lateness seen on any scheduled callback
+since reset, whether or not that callback exceeded `LATETHRESH`; early
+callbacks never reduce it. It saturates at `UINT32_MAX`.
+
+`LATE_CALLBACK` is **informational** and is not in the blocking fault mask
+`0x0E`. A late callback never stops motion by itself:
+
+- A late STEP-rise callback still writes STEP high, counts the step, and
+  completes its pulse to at least `PULSE`; it emits no extra step.
+- A late DIR callback still writes DIR and continues normally.
+- A late callback during homing or STOP deceleration does not abort or change
+  that operation unless a real pulse-width, minimum-interval, or DIR
+  setup/hold violation also occurs.
+
+`PULSE_TOO_SHORT` and real pulse-width or DIR setup/hold violations remain
+blocking faults exactly as in Section 7. Every late callback increments `late`
+even when other fault flags are set in the same callback, and flags may
+combine; no priority ordering is required. `CLEARFAULT` clears the
+`LATE_CALLBACK` bit but preserves `late` and `late_max`. `RESET` clears both.
 
 ---
 
@@ -220,11 +299,15 @@ the `DIRINV` parameter.
 - DIR is changed only while the core is `IDLE`.
 - If the new move has the same logical direction as the previous move, DIR is
   left unchanged.
-- If the new move has the opposite logical direction, DIR is written, then the
-  core waits at least `DIRSETUP` microseconds before the first STEP rising
-  edge.
+- If the new move has the opposite logical direction, DIR is written first,
+  then the post-write `hal_time_us()` timestamp is read (Section 1). The core
+  waits at least `DIRSETUP` microseconds from that post-write time before the
+  first STEP rising edge.
 - DIR remains stable for the whole move and for at least `DIRHOLD`
-  microseconds after the last STEP rising edge.
+  microseconds after the actual post-write timestamp of the last STEP rising
+  edge.
+- A late DIR callback still writes DIR, increments `late`, sets the
+  informational `LATE_CALLBACK` flag, and continues normally.
 - A reversal requested while a move or homing operation is active is rejected
   with `ERR BUSY` and sets the `MOVE_REJECTED` fault. The active move continues
   unchanged.
@@ -290,25 +373,26 @@ Preconditions:
 - The core MUST be `IDLE`.
 - A blocking fault (`LIMIT_HIT`, `PULSE_TOO_SHORT`, or `HOMING_FAILED`) MUST be
   cleared with `CLEARFAULT` before homing.
-- `MOVE_REJECTED` is informational and does not block homing.
+- `MOVE_REJECTED` and `LATE_CALLBACK` are informational and do not block
+  homing.
 
 The homing sequence is:
 
-1. **Initial switch check.** If the limit switch is already asserted, move away
-   from the switch in the direction opposite to `HOMEDIR` at `HOMESPEED` for at
-   most `HOMEBACKOFF` steps, stopping as soon as the switch deasserts. If the
-   switch is still asserted after `HOMEBACKOFF` steps, homing fails with
-   `HOMING_FAILED`.
+1. **Initial switch check.** If the debounced limit state (Sections 4.5 and
+   4.6) is already asserted, move away from the switch in the direction
+   opposite to `HOMEDIR` at `HOMESPEED` for at most `HOMEBACKOFF` steps,
+   stopping as soon as the debounced state deasserts. If the debounced state is
+   still asserted after `HOMEBACKOFF` steps, homing fails with `HOMING_FAILED`.
 2. **Approach.** Move toward the switch in the `HOMEDIR` direction at
    `HOMESPEED`, using the normal trapezoidal generator with the configured
-   `ACCEL` for a gentle ramp. The switch is sampled on every step. A trigger is
-   recognised only after two consecutive asserted samples. On trigger, the
-   current pulse is completed, no further approach steps are emitted, and the
-   core proceeds to back-off.
+   `ACCEL` for a gentle ramp. The limit sample is processed once per STEP
+   falling edge through the shared debounce filter (Section 4.5). On a
+   debounced asserted trigger, the current pulse is completed, no further
+   approach steps are emitted, and the core proceeds to back-off.
 3. **Back-off.** Reverse direction and move `HOMEBACKOFF` steps away from the
-   switch at `HOMESPEED`, using the normal trapezoidal generator. If the switch
-   is still asserted after the back-off completes, homing fails with
-   `HOMING_FAILED`.
+   switch at `HOMESPEED`, using the normal trapezoidal generator. If the
+   debounced state is still asserted after the back-off completes, homing
+   fails with `HOMING_FAILED`.
 4. **Set zero.** On successful completion, set `position_steps = 0`. The
    cumulative `step_count` is not reset.
 
@@ -333,13 +417,94 @@ the 60,000-step nominal full travel. The default is 100,000 steps.
 
 ### 4.4 Limit hit during a normal move
 
-If `LIMITEN` is 1 and the limit switch is asserted during a non-homing move,
-the core stops after completing the current pulse, sets `LIMIT_HIT`, and
+If `LIMITEN` is 1 and the debounced limit state is asserted during a non-homing
+move, the core stops after completing the current pulse, sets `LIMIT_HIT`, and
 abandons the remaining target. The position counter retains all emitted steps.
 No new motion is accepted until `CLEARFAULT` is issued.
 
 A limit assertion during homing approach is the expected trigger and MUST NOT
 set `LIMIT_HIT`.
+
+### 4.5 Limit input debounce
+
+Every limit observation uses one shared debounce filter: the initial homing
+check, homing release, approach and back-off, normal-move `LIMITEN`, and homing
+failure checks. Raw `hal_limit_read()` results MUST NOT directly trigger,
+release, or fail any operation.
+
+A limit decision is accepted only after two consecutive raw samples taken at
+distinct `hal_time_us()` values agree. A sample taken at the same timestamp as
+the preceding stored sample is ignored. The filter stores the most recent
+distinct-timestamp sample plus the currently accepted debounced state; the
+debounced state is `unknown` until the first pair of consecutive distinct-time
+samples agree. After that, a new pair of consecutive agreeing samples accepts
+a transition to the new state.
+
+Filter initialisation for a `MOVE` or `HOME` command is:
+
+1. At command acceptance, take sample S1 at `t1 = hal_time_us()` after applying
+   `LIMITPOL` (Section 4.6).
+2. Take sample S2 in the callback that precedes the first STEP rising edge:
+   - if a DIR write is required, in the DIR-setup callback after the DIR write,
+     using its post-write time;
+   - if no DIR write is required, in the first STEP-rise callback before
+     writing STEP high, using its dispatch time.
+3. S1 and S2 must have distinct timestamps. If `t2 == t1`, ignore S2 and
+   schedule a one-shot sample callback at `t1 + 1 us` to obtain a distinct
+   second sample before the first STEP rising edge. This is start-up
+   initialisation and is not a pause during active motion.
+4. If the two samples disagree, the filter remains `unknown` and further
+   one-shot samples at consecutive distinct times are scheduled until two
+   consecutive samples agree; the first STEP rising edge is held off until the
+   filter has an accepted state. No busy-wait is allowed.
+
+Once motion has started, one raw sample is taken per STEP falling edge. Motion
+does not pause while a confirming sample is pending; if a sample creates a new
+candidate state, motion continues until a second agreeing distinct-time sample
+accepts it. The sample time for a falling-edge sample is the falling callback's
+dispatch time. On accepting an asserted state during a normal move with
+`LIMITEN = 1`, the core stops after the current pulse and sets `LIMIT_HIT`; it
+does not emit another rising edge. If the debounced state is already asserted
+during initialisation at command acceptance and `LIMITEN = 1`, no STEP edge is
+emitted and the core sets `LIMIT_HIT` and enters `FAULT`.
+
+The shared filter is reset to `unknown` when a new `MOVE` or `HOME` command is
+accepted and whenever `LIMITPOL` changes value. It is not reset between phases
+of one `HOME` operation; the same filter state carries from release to
+approach to back-off. A homing trigger or release is a debounced-state
+transition; the two-sample rule in this section replaces the former
+approach-only consecutive-sample rule.
+
+### 4.6 Limit input polarity and fail-safe wiring
+
+`LIMITPOL` selects the asserted electrical level for all limit inputs:
+
+- `LIMITPOL = 0` (default): active-low. An electrically low input is asserted.
+  This is the normal wiring for a normally-open switch to ground with a
+  pull-up.
+- `LIMITPOL = 1`: active-high. An electrically high input is asserted. This is
+  the fail-safe wiring for a normally-closed switch to ground with a pull-up:
+  actuating the switch or breaking the wire opens the circuit, the input is
+  pulled high, and the core sees it as asserted.
+
+The HAL returns raw electrical levels per channel. The core applies polarity
+per channel before debounce. If `raw` is encoded as `1` when the electrical
+input is low and `0` when high, `logical_asserted = raw XOR LIMITPOL`.
+Equivalently, if `raw_high` is `1` when the electrical input is high, then
+`logical_asserted = (!raw_high) XOR LIMITPOL`. Any asserted channel wins; no
+channel may mask another asserted channel.
+
+`LIMITPOL` is settable only while idle, is preserved across `CLEARFAULT`, and
+is restored to `0` by `RESET`. Changing its value resets the debounce filter to
+`unknown`. Polarity remains in the core for the mock and RP2040 builds; no HAL
+polarity setter is required.
+
+Fail-safe requirement: with `LIMITPOL = 1`, a disconnected (floating-high)
+normally-closed input MUST be treated as asserted. `HOME` must therefore take
+the initial-switch-check path and either release safely or fail with
+`HOMING_FAILED`; it MUST NOT silently treat the broken wire as clear. If the
+input cannot deassert during release or back-off, homing must fail. A broken
+wire must never allow a normal move with `LIMITEN = 1` to proceed as if clear.
 
 ---
 
@@ -354,24 +519,32 @@ values as minimums.
 
 | Parameter | Symbol | Datasheet value | Core minimum | Core default |
 | --- | --- | --- | --- | --- |
-| STEP minimum HIGH pulse width | `tA` | 1 microsecond | `PULSE`, at least 1 microsecond | 2 microseconds |
-| STEP minimum LOW pulse width | `tB` | 1 microsecond | `PULSE`, at least 1 microsecond | 2 microseconds |
+| STEP minimum HIGH pulse width | `tA` | 1 microsecond | `PULSE`, at least 1 microsecond | 10 microseconds |
+| STEP minimum LOW pulse width | `tB` | 1 microsecond | `PULSE`, at least 1 microsecond | 10 microseconds |
 | Setup time, input change to STEP rising edge | `tC` | 200 nanoseconds | `DIRSETUP`, at least 1 microsecond | 2 microseconds |
 | Hold time, STEP rising edge to input change | `tD` | 200 nanoseconds | `DIRHOLD`, at least 1 microsecond | 2 microseconds |
 
 The HAL timer resolution is 1 microsecond, so the 200 nanosecond setup and hold
 requirements cannot be represented as a smaller delay. Any non-zero programmed
 delay is at least 1 microsecond, which is greater than 200 nanoseconds and
-therefore satisfies the datasheet minimum.
+therefore satisfies the datasheet minimum. The A4988 minimum for `tA` and `tB`
+is **1 microsecond** (Figure 1 and its timing table, page 6); the default
+`PULSE` is 10 microseconds to provide margin. `PULSE` may be set to the core
+minimum of 1 microsecond only when the `SPEED`/`HOMESPEED` cross-constraint in
+Section 6.2 permits it.
 
 The core enforces:
 
-- STEP HIGH time at least `PULSE` and at least 1 microsecond.
-- STEP LOW time at least `PULSE` and at least 1 microsecond.
+- STEP HIGH time at least `PULSE` and at least 1 microsecond. The high pulse
+  starts at the STEP rising write and is measured from the STEP post-write
+  timestamp; the falling-edge schedule is traced from that post-write value
+  (Section 1), not from the scheduled target.
+- STEP LOW time at least `PULSE` and at least 1 microsecond. The falling edge
+  writes low immediately and needs no post-write timestamp.
 - DIR stable for at least `DIRSETUP` microseconds before the first STEP rising
-  edge of a move.
+  edge of a move, measured from the DIR post-write timestamp.
 - DIR stable for at least `DIRHOLD` microseconds after the last STEP rising
-  edge of a move.
+  edge of a move, measured from the STEP rising post-write timestamp.
 
 If a different datasheet revision is used, these values MUST be re-verified
 against that revision before hardware validation.
@@ -390,7 +563,7 @@ power-on.
 | --- | ---: | ---: | ---: | --- |
 | `SPEED` | 200 | 1 | 4000 | steps/s |
 | `ACCEL` | 400 | 1 | 100000 | steps/s^2 |
-| `PULSE` | 2 | 1 | 1000 | STEP HIGH and LOW time, microseconds |
+| `PULSE` | 10 | 1 | 1000 | STEP HIGH and LOW time, microseconds; A4988 `tA`/`tB` minimum is 1 microsecond |
 | `DIRSETUP` | 2 | 1 | 1000 | DIR setup time, microseconds |
 | `DIRHOLD` | 2 | 1 | 1000 | DIR hold time, microseconds |
 | `DIRINV` | 0 | 0 | 1 | 0 = normal, 1 = invert DIR pin |
@@ -401,6 +574,8 @@ power-on.
 | `HOMELIMIT` | 100000 | 70000 | 1000000 | maximum approach steps; must exceed the 60,000-step nominal full travel by at least 10,000 steps |
 | `HOMEDIR` | -1 | -1 | +1 | -1 or +1 |
 | `LIMITEN` | 1 | 0 | 1 | 1 = stop on limit during normal moves |
+| `LATETHRESH` | 10 | 0 | 1000000 | Maximum allowed callback lateness, microseconds; 0 flags any positive lateness |
+| `LIMITPOL` | 0 | 0 | 1 | 0 = active-low, 1 = active-high (normally-closed fail-safe) |
 
 The defaults are deliberately conservative: low speed, gentle acceleration,
 short pulses, and 16 microsteps.
@@ -419,8 +594,8 @@ is true:
 
 - The value is outside the table range.
 - `MICROSTEP` is not exactly 1, 2, 4, 8, or 16.
-- `DIRINV`, `DRYRUN`, `LIMITEN`, or `HOMEDIR` is not one of its allowed
-  discrete values.
+- `DIRINV`, `DRYRUN`, `LIMITEN`, `LIMITPOL`, or `HOMEDIR` is not one of its
+  allowed discrete values.
 - The value is not a valid decimal integer or overflows the parser.
 - The new `SPEED` would make `1,000,000 / SPEED < 2 * PULSE + 1`, so that a
   STEP pulse could not fit between rising edges.
@@ -431,7 +606,9 @@ is true:
 All `SET` commands are rejected with `ERR BUSY` while a move or homing
 operation is active. Parameter changes take effect at the next move or homing
 operation. `MICROSTEP` is applied immediately while idle, but does not rescale
-the position counter.
+the position counter. `LIMITPOL` is applied immediately when accepted while
+idle and resets the debounce filter to `unknown`; `LATETHRESH` applies to
+subsequent scheduled callbacks without resetting the counter or `late_max`.
 
 A `MOVE` command is rejected with `ERR RANGE` if its magnitude exceeds
 1,000,000 steps or if the resulting position would overflow `int32_t`.
@@ -463,24 +640,43 @@ progress are observed with `STATUS`.
 | `SET <PARAM> <value>` | `ERR UNKNOWN` | Unknown parameter. |
 | `GET <PARAM>` | `OK <PARAM> <value>` | Current value. |
 | `GET <PARAM>` | `ERR UNKNOWN` | Unknown parameter. |
-| `STATUS` | `STATUS state=<state> pos=<n> steps=<n> last_interval_us=<n> faults=0x<hex>` | Telemetry snapshot. |
-| `CLEARFAULT` | `OK` | Clear all fault flags when idle. |
+| `STATUS` | `STATUS state=<state> pos=<n> steps=<n> last_interval_us=<n> late=<n> late_max=<n> faults=0x<hex>` | Telemetry snapshot. `<hex>` is exactly two lower-case hexadecimal digits. |
+| `CLEARFAULT` | `OK` | Clear all fault flags when idle. Preserves `late` and `late_max`. |
 | `CLEARFAULT` | `ERR BUSY` | Motion active. |
-| `RESET` | `OK RESET` | Restore defaults, position 0, step count 0, faults cleared. |
+| `RESET` | `OK RESET` | Restore defaults, position 0, step count 0, `late` 0, `late_max` 0, faults cleared. |
 | `RESET` | `ERR BUSY` | Motion active. |
 | any unknown command | `ERR UNKNOWN` | No state change. |
 | malformed command | `ERR SYNTAX` | No state change. |
 
 State values are `IDLE`, `ACCEL`, `CRUISE`, `DECEL`, `HOMING`, and `FAULT`.
 
+The new parameter commands use the same syntax and error rules as all other
+parameters:
+
+| Command | Reply | Notes |
+| --- | --- | --- |
+| `SET LATETHRESH <v>` | `OK LATETHRESH <v>` | Accepted when `0 <= v <= 1000000` and idle. |
+| `SET LATETHRESH <v>` | `ERR RANGE LATETHRESH` | Out of range or invalid integer; old value retained. |
+| `SET LATETHRESH <v>` | `ERR BUSY` | Motion active; no change. |
+| `GET LATETHRESH` | `OK LATETHRESH <value>` | Current value, default `10`. |
+| `SET LIMITPOL <v>` | `OK LIMITPOL <v>` | Accepted only when `v` is exactly `0` or `1` and idle. Changes the value only on acceptance and resets the debounce filter to `unknown`. |
+| `SET LIMITPOL <v>` | `ERR RANGE LIMITPOL` | Invalid value; old value retained. |
+| `SET LIMITPOL <v>` | `ERR BUSY` | Motion active; no change. |
+| `GET LIMITPOL` | `OK LIMITPOL <value>` | Current value, default `0`. |
+
 Fault bits in the `STATUS` reply are:
 
-| Bit | Mask | Name |
-| --- | ---: | --- |
-| 0 | 0x01 | `MOVE_REJECTED` |
-| 1 | 0x02 | `LIMIT_HIT` |
-| 2 | 0x04 | `PULSE_TOO_SHORT` |
-| 3 | 0x08 | `HOMING_FAILED` |
+| Bit | Mask | Name | Class |
+| --- | ---: | --- | --- |
+| 0 | 0x01 | `MOVE_REJECTED` | Informational |
+| 1 | 0x02 | `LIMIT_HIT` | Blocking |
+| 2 | 0x04 | `PULSE_TOO_SHORT` | Blocking |
+| 3 | 0x08 | `HOMING_FAILED` | Blocking |
+| 4 | 0x10 | `LATE_CALLBACK` | Informational |
+
+The blocking fault mask is **`0x0E`** (`LIMIT_HIT | PULSE_TOO_SHORT |
+HOMING_FAILED`). The informational fault mask is `0x11` (`MOVE_REJECTED |
+LATE_CALLBACK`).
 
 Example replies:
 
@@ -490,7 +686,11 @@ Example replies:
 - `SET SPEED 250` -> `OK SPEED 250`
 - `SET SPEED 0` -> `ERR RANGE SPEED`
 - `GET SPEED` -> `OK SPEED 250`
-- `STATUS` -> `STATUS state=IDLE pos=0 steps=1234 last_interval_us=0 faults=0x00`
+- `SET LATETHRESH 25` -> `OK LATETHRESH 25`
+- `GET LATETHRESH` -> `OK LATETHRESH 25`
+- `SET LIMITPOL 1` -> `OK LIMITPOL 1`
+- `GET LIMITPOL` -> `OK LIMITPOL 1`
+- `STATUS` -> `STATUS state=IDLE pos=0 steps=1234 last_interval_us=0 late=0 late_max=0 faults=0x00`
 - `CLEARFAULT` -> `OK`
 
 ---
@@ -504,7 +704,9 @@ The core reports the following values through `STATUS`:
 | `state` | enumeration | `IDLE`, `ACCEL`, `CRUISE`, `DECEL`, `HOMING`, or `FAULT` |
 | `pos` | signed 32-bit | Exact signed position in emitted steps |
 | `steps` | unsigned 64-bit | Cumulative STEP rising edges since reset |
-| `last_interval_us` | unsigned 32-bit | Time between the last two STEP rising edges; 0 if fewer than two edges since reset |
+| `last_interval_us` | unsigned 32-bit | Difference between the actual post-write timestamps of the last two STEP rising edges; 0 if fewer than two edges since reset |
+| `late` | unsigned 32-bit | Number of scheduled callbacks whose lateness was strictly greater than `LATETHRESH` since reset; saturates at `UINT32_MAX` |
+| `late_max` | unsigned 32-bit | Largest positive lateness observed on any scheduled callback since reset, in microseconds; 0 if none; saturates at `UINT32_MAX` |
 | `faults` | unsigned 8-bit | Fault bit mask from Section 6.3 |
 
 Fault behaviour:
@@ -512,23 +714,37 @@ Fault behaviour:
 - `MOVE_REJECTED` is set when a `MOVE` or `HOME` is rejected because of
   `ERR BUSY`, `ERR RANGE`, or `ERR FAULT`. It is informational and does not by
   itself block motion.
-- `LIMIT_HIT` is set when the limit switch is asserted during a non-homing move
-  with `LIMITEN = 1`. It stops motion and is blocking.
+- `LIMIT_HIT` is set when the debounced limit state is asserted during a
+  non-homing move with `LIMITEN = 1`. It stops motion and is blocking.
 - `PULSE_TOO_SHORT` is set if the core detects that an actual STEP HIGH or LOW
-  time is shorter than `PULSE` or shorter than 1 microsecond, or that a timer
-  callback arrived too late to honour the minimum interval. It is blocking.
+  time is shorter than `PULSE` or shorter than 1 microsecond, or that a real
+  timer overrun or DIR setup/hold violation prevents honouring a timing
+  minimum. It is blocking.
 - `HOMING_FAILED` is set when the approach reaches `HOMELIMIT` without a
-  trigger, when the switch remains asserted after an initial or final
-  back-off, or when the back-off cannot release the switch. It is blocking.
+  debounced trigger, when the debounced state remains asserted after an initial
+  or final back-off, or when the back-off cannot release the switch. It is
+  blocking.
+- `LATE_CALLBACK` is set when any scheduled callback runs later than its
+  scheduled target by strictly more than `LATETHRESH` microseconds; `late`
+  increments and `late_max` updates for each such callback. It is
+  **informational**: it never stops motion by itself, and late STEP-rise, DIR,
+  homing, and STOP callbacks continue normally unless a real timing violation
+  also occurs. A late STEP-rise callback still writes STEP high, counts the
+  step, and completes its pulse; no extra step is emitted.
 
-Blocking faults (`LIMIT_HIT`, `PULSE_TOO_SHORT`, `HOMING_FAILED`) stop all
-motion and prevent new `MOVE` or `HOME` commands until `CLEARFAULT` is issued.
-`CLEARFAULT` clears all four flags and returns the state to `IDLE` when no
-motion is active. It does not modify the position counter or step count.
+Blocking faults (`LIMIT_HIT`, `PULSE_TOO_SHORT`, `HOMING_FAILED`, mask `0x0E`)
+stop all motion and prevent new `MOVE` or `HOME` commands until `CLEARFAULT` is
+issued. Informational faults (`MOVE_REJECTED`, `LATE_CALLBACK`, mask `0x11`) do
+not by themselves block motion. `CLEARFAULT` clears all five fault flags
+(including `LATE_CALLBACK`) and returns the state to `IDLE` when no motion is
+active. It preserves `late`, `late_max`, position, step count, `LIMITPOL`, and
+`LATETHRESH`; `RESET` clears `late` and `late_max` and restores defaults.
+Flags may combine in one callback; no priority ordering is required, and a late
+callback increments `late` even if another flag is set in the same callback.
 
-`last_interval_us` is updated on every STEP rising edge. In dry-run mode, the
-same telemetry is updated as if STEP edges had been emitted, but no pins are
-toggled.
+`last_interval_us` is updated on every STEP rising edge using the actual
+post-write timestamps. In dry-run mode, the same telemetry is updated as if
+STEP edges had been emitted, but no pins are toggled.
 
 ---
 
@@ -541,34 +757,64 @@ the test harness; the core itself remains integer-only.
 | No. | Criterion | Number | Test method and pass condition |
 | ---: | --- | --- | --- |
 | 1 | Total steps emitted equals the target | 10,000 random accepted moves plus boundary targets 0, 1, 2, 3, 7, 100, 1,000, 10,000 | Mock counts STEP rising edges. For every accepted move, count must equal the target magnitude exactly. `MOVE 0` must produce zero edges. Pass: 100 percent exact. |
-| 2 | Per-interval error is under 1 percent at named speeds | Speeds 100, 250, 500, 1,000, 2,000, 4,000 steps/s (ideal cruise intervals 10,000, 4,000, 2,000, 1,000, 500, 250 microseconds); accelerations 100, 1,000, 10,000, 100,000 steps/s^2; 1,000 random triangle and trapezoid moves per speed | Compare every emitted interval with the reference time-position profile. Require maximum relative error < 1.0 percent and RMS relative error < 0.5 percent at every named speed. The worst analytic point is 4,000 steps/s: 1.01 / 250 = 0.404 percent. Pass: all runs. |
+| 2 | Per-interval error is under 1 percent at named speeds | Speeds 100, 250, 500, 1,000, 2,000, 4,000 steps/s (ideal cruise intervals 10,000, 4,000, 2,000, 1,000, 500, 250 microseconds); accelerations 100, 1,000, 10,000, 100,000 steps/s^2; 1,000 random triangle and trapezoid moves per speed | Zero injected callback latency and zero modeled write delay only. Compare every emitted interval with the reference time-position profile. Require maximum relative error < 1.0 percent and RMS relative error < 0.5 percent at every named speed. The worst analytic point is 4,000 steps/s: 1.01 / 250 = 0.404 percent. Pass: all runs. |
 | 3 | Full-range exhaustive interval sweep | Every integer `SPEED` from 1 to 4,000, every integer `ACCEL` from 1 to 100,000, every move length `D` from 1 to 1,000,000, and every step `n` from 1 to `D`; this is a long-running offline sweep | For every reachable interval, record measured absolute and relative error against the ideal. Report the overall maximum and the 100 worst cases. Pass: measured maximum absolute <= 1.01 microseconds and measured maximum relative < 1.0 percent. Until this sweep completes, 1.01 microseconds is only the analytic bound, not a measured claim. |
-| 4 | Cumulative total move time error | Move lengths 1, 100, 10,000, 1,000,000 steps at speeds 100, 1,000, 2,000, 4,000 steps/s and accelerations 100, 1,000, 100,000 steps/s^2 | Compare the actual last STEP rising edge time with ideal `T(D)`. Require absolute error <= 1.0 microsecond for every move and no growth with move length. A relative-interval implementation fails this test by construction. Pass: all runs. |
+| 4 | Cumulative total move time error | Move lengths 1, 100, 10,000, 1,000,000 steps at speeds 100, 1,000, 2,000, 4,000 steps/s and accelerations 100, 1,000, 100,000 steps/s^2 | Zero injected callback latency and zero modeled write delay only. Compare the actual last STEP rising edge time with ideal `T(D)`. Require absolute error <= 1.0 microsecond for every move and no growth with move length. A relative-interval implementation fails this test by construction. Pass: all runs. |
 | 5 | Peak speed and acceleration within tolerance | Same 1,000 runs as criterion 2 | Estimate speed from `1e6 / interval`; estimate acceleration over a 10-step moving average. Require peak speed <= `SPEED * 1.01 + 1` step/s. For moves of at least 10 steps, require peak acceleration <= `ACCEL * 1.05`. For moves shorter than 10 steps, check peak speed only. Pass: all runs. |
-| 6 | No STEP pulse shorter than the minimum | 1,000,000 random moves, including `PULSE = 1`, `SPEED = 4,000`, and direction reversals | Mock records every edge with microsecond timestamps. Require every STEP HIGH and LOW time >= `PULSE` and >= 1 microsecond. Require every DIR setup >= `DIRSETUP` and every DIR hold >= `DIRHOLD`. Pass: zero violations. |
-| 7 | Position counter exact after 1,000,000 random moves | 1,000,000 random commands using a deterministic seed, including accepted moves, zero moves, rejected moves, `STOP`, and homing | Maintain an independent `int64_t` reference position and `uint64_t` reference step count. Compare with the core after every accepted move. Require exact equality, no `int32_t` overflow, and no drift. Pass: 100 percent exact. |
-| 8 | Every out-of-limit parameter is rejected | Every parameter at `min-1`, `min`, `max`, and `max+1` using the numeric limits in Section 6.1; all invalid discrete values; non-numeric and overflowing values; all cross-constraint violations; 10,000 random invalid commands | Each must reply with the correct `ERR RANGE` or `ERR SYNTAX`, leave the previous parameter value unchanged, start no motion, and produce no STEP edges. Pass: 100 percent rejected. |
-| 9 | Homing failure is bounded | 100 runs with a switch that never asserts, using `HOMELIMIT` at its default 100,000 and at its minimum 70,000 | Require the core to stop within `HOMELIMIT + 1` approach steps, set `HOMING_FAILED`, retain the exact emitted position, and refuse further motion until `CLEARFAULT`. Pass: all runs. |
+| 6 | No STEP pulse shorter than the minimum | 1,000,000 random moves, including `PULSE = 1`, `SPEED = 4,000`, and direction reversals, plus latency runs from criterion 11 | Mock records every edge with microsecond timestamps. Require every STEP HIGH and LOW time >= `PULSE` and >= 1 microsecond. Require every DIR setup >= `DIRSETUP` and every DIR hold >= `DIRHOLD`. Pass: zero violations. |
+| 7 | Position counter exact after 1,000,000 random moves | 1,000,000 random commands using a deterministic seed, including accepted moves, zero moves, rejected moves, `STOP`, and homing, plus latency runs from criterion 11 | Maintain an independent `int64_t` reference position and `uint64_t` reference step count. Compare with the core after every accepted move and at the end of each latency run. Require exact equality, no `int32_t` overflow, and no drift. Pass: 100 percent exact. |
+| 8 | Every out-of-limit parameter is rejected | Every parameter at `min-1`, `min`, `max`, and `max+1` using the numeric limits in Section 6.1, including `LATETHRESH` and `LIMITPOL`; all invalid discrete values; non-numeric and overflowing values; all cross-constraint violations; 10,000 random invalid commands | Each must reply with the correct `ERR RANGE` or `ERR SYNTAX`, leave the previous parameter value unchanged, start no motion, and produce no STEP edges. Pass: 100 percent rejected. |
+| 9 | Homing failure is bounded | 100 runs with a switch that never asserts, using `HOMELIMIT` at its default 100,000 and at its minimum 70,000, in each `LIMITPOL` mode | Require the core to stop within `HOMELIMIT + 1` approach steps, set `HOMING_FAILED`, retain the exact emitted position, and refuse further motion until `CLEARFAULT`. Pass: all runs. |
+| 10 | Limit debounce and fail-safe polarity | Bounce sequences shorter than two distinct-time samples and stable transitions across two samples, in initial homing checks, release, approach, back-off, normal moves, and homing failure checks; both `LIMITPOL` modes; normally-closed open and broken-wire conditions; multi-channel masking | A single raw sample must not trigger, release, or fail motion. A transition is accepted only after two consecutive raw samples at distinct `hal_time_us()` values agree. Changing `LIMITPOL` resets the filter to unknown. `LIMITPOL = 1` must treat an open or floating-high normally-closed input as asserted and `HOME` must fail or release safely; one channel must not mask another. Pass: zero false decisions and every accepted transition matches the debounced state. |
+| 11 | Injected callback latency | Deterministic latency injected on DIR, STEP-rise, and STEP-fall callbacks at `0`, `1`, `LATETHRESH`, `LATETHRESH + 1`, `PULSE`, one pulse width, one step interval, and one value larger than a step interval, for short and long moves, STOP deceleration, and homing | With lateness `<= LATETHRESH`: exact final position and step count, no STEP pulse shorter than `PULSE` or 1 microsecond, DIR setup/hold at least their parameters, `late` unchanged, `late_max` records the largest positive lateness, and `LATE_CALLBACK` not set by that callback. With lateness `> LATETHRESH`: `LATE_CALLBACK` set, `late` incremented once per late callback, `late_max` records the largest lateness, and motion/homing/STOP outcome is unchanged unless a real pulse-width or interval violation also sets blocking `PULSE_TOO_SHORT`. Recovery after `CLEARFAULT` works, with `late` and `late_max` preserved. Assert exact position and step count; do not apply the timing tolerances of criteria 2 and 4 to latency runs. Pass: all injected runs. |
 
 ---
 
 ## 9. Test environment and limitations
 
-All testing before hardware exists uses a simulated timer and mock pins. The
-simulated timer has no interrupt latency, USB traffic, DMA activity, or other
-scheduling jitter; the interval and cumulative criteria in Section 8 are
-deterministic-timer criteria.
+All testing before hardware exists uses a simulated timer and mock pins. In the
+zero-latency baseline, the simulated timer has no interrupt latency, USB
+traffic, DMA activity, or other scheduling jitter; the interval and cumulative
+criteria in Section 8 are deterministic-timer criteria. Latency runs inject
+deterministic callback latency and are separate from the baseline.
 
 - The simulated timer supplies virtual microseconds and invokes scheduled
-  callbacks deterministically.
+  callbacks deterministically. The mock default injected callback latency is 0.
 - The mock pins record every STEP and DIR write with timestamps, so pulse
   widths, direction setup and hold times, interval errors, peak speed, and peak
   acceleration can be measured.
-- The mock limit input can be held inactive, asserted at a chosen step, or held
-  asserted to exercise homing failure.
-- The mock timer can inject late callbacks to verify `PULSE_TOO_SHORT`
-  detection.
+- The mock HAL MUST support deterministic callback-latency injection for the
+  callback kinds DIR, STEP rise, and STEP fall, as one-shot, repeating, or
+  every-callback latency. It advances its clock to `target + latency` before
+  invoking the callback, exposes the actual dispatch time through
+  `hal_time_us()`, and applies optional modeled pin-write delay separately from
+  callback dispatch latency.
+- The mock pins and timer MUST keep an ordered log of pin writes and
+  `hal_time_us()` reads so a test can assert that STEP-rise and DIR callbacks
+  perform the write before the post-write time read (Section 1).
+- The mock limit inputs provide raw per-channel setters for both electrical
+  levels. `mock_hal_set_limit(bool asserted)` remains a logical setter that
+  behaves as active-low (`LIMITPOL = 0`) so existing tests keep their meaning;
+  new polarity tests use the raw per-channel setters.
+- The mock limit input can be held inactive, asserted at a chosen step, held
+  asserted to exercise homing failure, or toggled to exercise debounce and
+  broken-wire fail-safe conditions.
+- The mock timer can inject late callbacks to verify `LATE_CALLBACK`, `late`,
+  `late_max`, and independent `PULSE_TOO_SHORT` detection.
 - Tests are deterministic and repeatable on a PC.
+
+`tests/stage3_runner.c` and `tests/reference_stage3.py` remain zero-latency
+only: their reference timing model assumes exact scheduled ticks and does not
+model injected dispatch latency or modeled pin-write delay. Latency runs assert
+exact counts, pulse floors, direction timing, telemetry, and fault behaviour,
+not the reference-profile timing tolerances. A comment in those files MUST
+state this reason.
+
+Latency runs are added to `tests/test_pulse_stress.c`,
+`tests/test_position_stress.c`, `tests/test_stop_decel.c`, and
+`tests/test_compliance.c`. Their existing zero-latency baselines and golden
+values remain in place; only changes required by other amendments to this
+specification may alter those zero-latency goldens.
 
 The following are **not tested** until real hardware exists:
 
@@ -578,10 +824,35 @@ The following are **not tested** until real hardware exists:
   `PULSE_TOO_SHORT`.
 - Electrical pulse shape, driver input thresholds, and A4988 timing margins.
 - Motor stalls, missed steps, resonance, and mechanical backlash.
-- Limit-switch bounce, noise, and electrical debounce behaviour.
+- Limit-switch bounce, noise, and electrical debounce behaviour. The two-sample
+  filter is a deterministic logic test, not a claim about real bounce
+  duration.
 - A4988 current limiting, thermal behaviour, and microstep accuracy.
 - Achievable real-world speed and acceleration.
 
 The core's correctness claims in this specification apply only to the
 simulated environment. Real timing, stalls, and resonance remain unverified
 until hardware validation is performed.
+
+---
+
+## 10. Test and golden impact by amendment
+
+This section lists the existing host tests and golden values affected by each
+amendment and the new tests required. New golden values must be derived in the
+test comments as required by the test plan (hand arithmetic or the reference
+script); they must not be copied from code output.
+
+| Amendment | Existing tests or goldens changed | New tests required |
+| --- | --- | --- |
+| (a) Post-write timing | No zero-latency golden changes: `test_extremes.c`, `test_timing_sweep.c`, `test_position_stress.c`, `test_dir_setup.c`, and `stage3_runner.c` keep their timing results. `test_pulse_floor.c` may need a white-box harness adjustment for write-first callbacks; no golden change. | Ordered write-then-time-read log assertion for DIR and STEP rise; modeled pin-write-delay check showing STEP fall needs no post-write read. |
+| (b) Late callbacks and telemetry | `test_protocol.c`: all three exact `STATUS` reply strings gain `late=0 late_max=0`. `test_compliance.c::test_late_callback`: old expectation that injected lateness alone necessarily sets `PULSE_TOO_SHORT` and stops motion is replaced by informational `LATE_CALLBACK`, `late`, `late_max`, and independent real-violation checks; expected fault masks and step counts change. `test_stage2.c` parameter/default tables gain `LATETHRESH` checks when updated in Stage 3. | Late counter increment, saturation at `UINT32_MAX`, `late_max`, threshold below/at/above/zero/maximum, strict `>` comparison, `CLEARFAULT` preservation, `RESET` clearing, flags combining with `PULSE_TOO_SHORT`, late STEP-rise/DIR/homing/STOP behavior. |
+| (c) Limit debounce | `test_compliance.c`: homing success `61` steps and dry-run homing success `61`; homing release failure `5` steps if confirmation changes it; homing failure bounded-run steps `70000`/`100000` and dry-run `70000`; normal limit-hit and limit-disabled expectations if confirmation delays stop. `test_stage2.c`: homing failure `-70000`/`70000U`, post-clear `-69999`, zero-backoff immediate fault/0 steps, and the `run_homing_with_limit_profile` trigger/release step profile. `test_position_stress.c`: homing success delta `151` and final goldens `5554518` steps and `13816216803` ticks if the debounce filter changes homing totals; homing-failure delta `70000` reviewed. `tools/run_mutations.py` `limit ignored` and `homing back-off` anchors move when the filter replaces raw reads. | Single glitch rejected, two-sample acceptance, initial-state rule, distinct-timestamp rule, polarity change resets to unknown, motion not paused during pending confirmation, debounce in normal move and all homing phases. |
+| (d) Limit polarity | Existing tests at default `LIMITPOL = 0` using `mock_hal_set_limit` keep their behavior; no goldens change from polarity alone. Debounce changes from (c) still apply. `test_stage2.c` and `test_param_matrix.c` parameter tables gain `LIMITPOL`. | `LIMITPOL` 0 and 1 for limit-hit and homing, invalid values, idle-only SET, preserved across `CLEARFAULT`, restored by `RESET`, broken/floating-high normally-closed input fails or releases safely, multi-channel no-masking. |
+| (e) Default `PULSE = 10` | `test_compliance.c`: reset expectation `GET PULSE` changes `OK PULSE 2` to `OK PULSE 10`. `test_stage2.c`: `default_value("PULSE")` changes `2` to `10`; parameter-rejection expected `GET PULSE 2` changes to `10` in two places. Timing tests that set `PULSE` explicitly (`test_dir_setup.c`, `test_extremes.c`, `test_timing_sweep.c`, `stage3_runner.c`, `test_pulse_stress.c`, `test_pulse_variation.c`, `test_range_sweep.c`) keep their values. | Default `PULSE` check and explicit `PULSE = 1` case; existing `PULSE = 1` white-box/stress coverage retained. |
+| (f) Mock latency injection and matrix | No existing zero-latency baseline or golden changes except those required by (b)-(e). `test_compliance.c::test_late_callback` is adapted to the new injection API and D2-D7 behavior. `tests/stage3_runner.c` and `tests/reference_stage3.py` receive zero-latency-only comments; their behavior and reference values do not change. | Dedicated latency tests plus latency runs in `test_pulse_stress.c`, `test_position_stress.c`, `test_stop_decel.c`, and `test_compliance.c`; matrix `0`, `1`, `LATETHRESH`, `LATETHRESH + 1`, `PULSE`, one pulse width, one step interval, and one value larger than a step interval; exact position/step count, pulse floor, DIR setup/hold, `late`, `late_max`, informational flag, STOP, homing, and recovery. |
+
+The following existing tests are expected to keep their zero-latency timing
+goldens unless an amendment above explicitly changes a count: `test_isqrt.c`,
+`test_dir_setup.c`, `test_extremes.c`, `test_timing_sweep.c`,
+`test_pulse_floor.c`, `test_pulse_variation.c`, and `test_range_sweep.c`.
