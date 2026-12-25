@@ -88,6 +88,15 @@ static void test_late_callback(void)
     check(core.late_max == 15U, "late dir callback", "late max");
     check(core.position == 20, "late dir callback", "wrong position");
     check(core.step_count == 20U, "late dir callback", "wrong steps");
+    (void)send_expect("MOVE 1", "OK MOVE 1", "late dir callback");
+    check(run_events(), "late dir callback", "move after late did not finish");
+    check(core.state == T_IDLE, "late dir callback", "not IDLE after late");
+    check(core.faults == STEPPER_FAULT_LATE_CALLBACK,
+          "late dir callback", "late fault not informational");
+    check(core.late_count == 1U, "late dir callback", "late count changed");
+    check(core.late_max == 15U, "late dir callback", "late max changed");
+    check(core.position == 21, "late dir callback", "wrong post-late position");
+    check(core.step_count == 21U, "late dir callback", "wrong post-late steps");
     (void)send_expect("CLEARFAULT", "OK", "late dir callback");
     check(core.faults == 0U, "late dir callback", "clear left faults");
     check(core.late_count == 1U, "late dir callback", "clear changed late");
@@ -524,6 +533,29 @@ static void test_dryrun_extra(void)
     check(mock_hal_edge_count() == 0U, "dryrun stop", "pin edges");
 }
 
+static void test_broken_wire_homing_fails_safe(void)
+{
+    reset_all();
+    (void)set_ok("HOMESPEED", 1000);
+    (void)set_ok("HOMEBACKOFF", 5);
+    (void)set_ok("HOMELIMIT", 70000);
+    (void)set_ok("HOMEDIR", -1);
+    (void)set_ok("LIMITPOL", 1);
+    mock_hal_set_limit_raw(0U, true);
+    mock_hal_set_limit_raw(1U, true);
+    mock_hal_clear_edges();
+    (void)send_expect("HOME", "OK HOMING", "broken wire homing");
+    check(!run_events(), "broken wire homing", "did not fault");
+    check(core.state == T_FAULT, "broken wire homing", "not FAULT");
+    check(core.faults == STEPPER_FAULT_HOMING_FAILED,
+          "broken wire homing", "wrong fault");
+    check(core.step_count == 5U, "broken wire homing",
+          "unsafe release or approach travel");
+    check(core.position == 5, "broken wire homing", "wrong release position");
+    check(mock_hal_edge_count() > 0U, "broken wire homing",
+          "no release motion observed");
+}
+
 int main(void)
 {
     test_late_callback();
@@ -534,6 +566,7 @@ int main(void)
     test_homing_failure_runs();
     test_homing_extra();
     test_dryrun_extra();
+    test_broken_wire_homing_fails_safe();
     printf("compliance checks=%d failures=%d\n", checks, failures);
     return (failures == 0) ? 0 : 1;
 }

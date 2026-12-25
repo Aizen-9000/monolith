@@ -6,7 +6,7 @@ Run from p01-motion with:
     python tools/run_mutations.py
 
 The script copies src/, include/, and tests/ into a temporary directory,
-applies each of the twelve review mutations to a fresh copy, builds every test
+applies each of the twenty-two review mutations to a fresh copy, builds every test
 program and the stage-3 runner with
 
     -std=c99 -Wall -Wextra -Wpedantic -Wconversion -O2
@@ -236,6 +236,158 @@ MUTATIONS: Tuple[Mutation, ...] = (
                       (uint8_t)PM_NORMAL, true);""",
                 """        begin_profile(core, dir, dist, 200U, core->accel,
                       (uint8_t)PM_NORMAL, true);""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "late detection removed",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    lateness = (int32_t)(now_us - core->event_target_us);
+    if (lateness > 0) {
+        uint32_t positive = (uint32_t)lateness;
+
+        if (positive > core->late_max) {
+            core->late_max = positive;
+        }
+        if (positive > core->late_thresh) {
+            core->faults = (uint8_t)(core->faults |
+                                     STEPPER_FAULT_LATE_CALLBACK);
+            if (core->late_count < UINT32_MAX) {
+                core->late_count++;
+            }
+        }
+    }""",
+                """    lateness = (int32_t)(now_us - core->event_target_us);
+    (void)lateness;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "late comparison > changed to >=",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                "        if (positive > core->late_thresh) {",
+                "        if (positive >= core->late_thresh) {",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "late counter not incremented",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """            if (core->late_count < UINT32_MAX) {
+                core->late_count++;
+            }""",
+                """            if (core->late_count < UINT32_MAX) {
+                (void)core->late_count;
+            }""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "late counter not saturating",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """            if (core->late_count < UINT32_MAX) {
+                core->late_count++;
+            }""",
+                """            core->late_count++;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "late cleared by CLEARFAULT",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """        hal_cancel_schedule();
+        core->faults = 0U;""",
+                """        hal_cancel_schedule();
+        core->faults = 0U;
+        core->late_count = 0U;
+        core->late_max = 0U;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "LATE_CALLBACK added to blocking mask",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    return (core->faults & (STEPPER_FAULT_LIMIT_HIT |
+                            STEPPER_FAULT_PULSE_TOO_SHORT |
+                            STEPPER_FAULT_HOMING_FAILED)) != 0U;""",
+                """    return (core->faults & (STEPPER_FAULT_LIMIT_HIT |
+                            STEPPER_FAULT_PULSE_TOO_SHORT |
+                            STEPPER_FAULT_HOMING_FAILED |
+                            STEPPER_FAULT_LATE_CALLBACK)) != 0U;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "STEP fall scheduled from callback-entry time (old behaviour)",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                "    schedule_event_at(core, write_ts + pulse_min, (uint8_t)EV_STEP_FALL);",
+                "    schedule_event_at(core, now + pulse_min, (uint8_t)EV_STEP_FALL);",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "debounce disabled",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    if (timestamp_us == core->limit_sample_us) {
+        return false;
+    }
+    asserted = limit_read_asserted(core);
+    if ((asserted ? 1U : 0U) == core->limit_sample_state) {
+        core->limit_deb_state = (uint8_t)(asserted ? LIM_ASSERTED : LIM_INACTIVE);
+    }""",
+                """    asserted = limit_read_asserted(core);
+    core->limit_deb_state = (uint8_t)(asserted ? LIM_ASSERTED : LIM_INACTIVE);""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "LIMITPOL ignored",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    if (core->limit_pol != 0U) {
+        logical = raw_high;
+    } else {
+        logical = (~raw_high) & HAL_LIMIT_CHANNEL_MASK;
+    }""",
+                """    (void)core;
+    logical = (~raw_high) & HAL_LIMIT_CHANNEL_MASK;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "default PULSE left at 2",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                "    core->pulse = 10U;",
+                "    core->pulse = 2U;",
                 1,
             ),
         ),

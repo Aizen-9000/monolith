@@ -856,6 +856,92 @@ static void test_home_failure_glitch(void)
     check(core.step_count == 70000U, "home failure glitch", "wrong step count");
 }
 
+static void test_homing_approach_debounce(void)
+{
+    uint64_t guard;
+    bool injected;
+    bool reverted;
+    bool asserted;
+    bool released;
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)set_ok("HOMESPEED", 1000);
+    (void)set_ok("HOMEBACKOFF", 20);
+    (void)set_ok("HOMELIMIT", 70000);
+    (void)set_ok("HOMEDIR", 1);
+    (void)set_ok("LIMITPOL", 0);
+    mock_hal_set_limit_raw(0U, true);
+    mock_hal_set_limit_raw(1U, true);
+    mock_hal_clear_edges();
+    (void)send_expect("HOME", "OK HOMING", "approach glitch rejected");
+    guard = 0U;
+    injected = false;
+    reverted = false;
+    while ((core.state == 1U || core.state == 2U || core.state == 3U ||
+            core.state == 4U) && mock_hal_has_pending() &&
+           (guard < 1000000ULL)) {
+        mock_hal_advance_next();
+        guard++;
+        if (!injected && (mock_hal_step_rise_count() >= 10U)) {
+            mock_hal_set_limit_raw(0U, false);
+            injected = true;
+        } else if (injected && !reverted) {
+            mock_hal_set_limit_raw(0U, true);
+            reverted = true;
+        }
+    }
+    check(guard < 1000000ULL, "approach glitch rejected", "event guard");
+    check(core.state == 5U, "approach glitch rejected", "not FAULT");
+    check(core.faults == STEPPER_FAULT_HOMING_FAILED,
+          "approach glitch rejected", "wrong fault");
+    check(core.position == 70000, "approach glitch rejected",
+          "wrong failure position");
+    check(core.step_count == 70000U, "approach glitch rejected",
+          "single asserted sample accepted");
+
+    reset_all();
+    (void)set_ok("SPEED", 1000);
+    (void)set_ok("ACCEL", 10000);
+    (void)set_ok("PULSE", 2);
+    (void)set_ok("HOMESPEED", 1000);
+    (void)set_ok("HOMEBACKOFF", 20);
+    (void)set_ok("HOMELIMIT", 70000);
+    (void)set_ok("HOMEDIR", 1);
+    (void)set_ok("LIMITPOL", 0);
+    mock_hal_set_limit_raw(0U, true);
+    mock_hal_set_limit_raw(1U, true);
+    mock_hal_clear_edges();
+    (void)send_expect("HOME", "OK HOMING", "approach two-sample accept");
+    guard = 0U;
+    asserted = false;
+    released = false;
+    while ((core.state == 1U || core.state == 2U || core.state == 3U ||
+            core.state == 4U) && mock_hal_has_pending() &&
+           (guard < 1000000ULL)) {
+        uint64_t rises;
+
+        mock_hal_advance_next();
+        guard++;
+        rises = mock_hal_step_rise_count();
+        if (!asserted && (rises >= 10U)) {
+            mock_hal_set_limit_raw(0U, false);
+            asserted = true;
+        } else if (asserted && !released && (rises >= 12U)) {
+            mock_hal_set_limit_raw(0U, true);
+            released = true;
+        }
+    }
+    check(guard < 1000000ULL, "approach two-sample accept", "event guard");
+    check(core.state == 0U, "approach two-sample accept", "not IDLE");
+    check(core.faults == 0U, "approach two-sample accept", "fault set");
+    check(core.position == 0, "approach two-sample accept", "position not zero");
+    check(core.step_count == 31U, "approach two-sample accept",
+          "wrong approach plus backoff steps");
+}
+
 int main(void)
 {
     test_parameters();
@@ -868,6 +954,7 @@ int main(void)
     home_latency_case(5U, 0, "home latency below");
     home_latency_case(11U, 1, "home latency above");
     test_home_failure_glitch();
+    test_homing_approach_debounce();
     printf("latency_limit checks=%d failures=%d\n", checks, failures);
     return (failures == 0) ? 0 : 1;
 }
