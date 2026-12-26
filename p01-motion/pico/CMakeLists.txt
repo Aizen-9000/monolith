@@ -29,6 +29,8 @@ target_include_directories(p01_motion PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/../include
 )
 
+pico_add_linker_script_override_path(p01_motion ${CMAKE_CURRENT_LIST_DIR}/linker FILES default_text_excludes.incl)
+
 target_compile_options(p01_motion PRIVATE -Wall -Wextra)
 
 target_link_libraries(p01_motion PRIVATE

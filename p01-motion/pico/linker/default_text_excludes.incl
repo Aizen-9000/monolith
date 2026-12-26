@@ -1,0 +1,1 @@
+*(EXCLUDE_FILE(*libgcc.a: *libm.a: *stepper_core.c.obj *pico_time/time.c.obj *hardware_timer/timer.c.obj *pico_divider/divider_hardware.S.obj *pico_int64_ops/pico_int64_ops_aeabi.S.obj *pico_mem_ops/mem_ops_aeabi.S.obj) .text*)

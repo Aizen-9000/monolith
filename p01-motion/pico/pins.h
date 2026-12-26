@@ -11,4 +11,10 @@
 #define PIN_MS3 9U
 #define PIN_ENABLE_ACTIVE_LOW 1
 
+/*
+ * PIN_ENABLE is actively driven inactive at boot before its direction is set.
+ * Fit an external pull-up to ENABLE (the inactive level for an active-low
+ * driver) so the driver stays disabled even while the RP2040 is in reset.
+ */
+
 #endif
