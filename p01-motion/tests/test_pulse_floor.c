@@ -1,9 +1,23 @@
 #include "mock_hal.h"
 
 #define stepper_core_init internal_core_init
+#define stepper_core_abort internal_core_abort
+#define stepper_core_driver_should_disable internal_core_driver_should_disable
+#define stepper_core_motion_preflight internal_core_motion_preflight
+#define stepper_core_motion_preflight_parsed internal_core_motion_preflight_parsed
+#define stepper_core_parse_command internal_core_parse_command
+#define stepper_core_apply_command internal_core_apply_command
+#define stepper_core_format_reply internal_core_format_reply
 #define stepper_core_command internal_core_command
 #include "../src/stepper_core.c"
 #undef stepper_core_init
+#undef stepper_core_abort
+#undef stepper_core_driver_should_disable
+#undef stepper_core_motion_preflight
+#undef stepper_core_motion_preflight_parsed
+#undef stepper_core_parse_command
+#undef stepper_core_apply_command
+#undef stepper_core_format_reply
 #undef stepper_core_command
 
 #include <stdint.h>

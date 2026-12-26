@@ -29,6 +29,7 @@ typedef struct stepper_core {
     uint8_t limit_pol;
 
     int32_t position;
+    bool position_valid;
     uint64_t step_count;
     uint32_t last_interval_us;
     uint32_t late_count;
@@ -82,7 +83,74 @@ typedef struct stepper_core {
     uint32_t limit_sample_us;
 } stepper_core_t;
 
+typedef enum {
+    STEPPER_CMD_NONE = 0,
+    STEPPER_CMD_MOVE,
+    STEPPER_CMD_HOME,
+    STEPPER_CMD_STOP,
+    STEPPER_CMD_SET,
+    STEPPER_CMD_GET,
+    STEPPER_CMD_STATUS,
+    STEPPER_CMD_CLEARFAULT,
+    STEPPER_CMD_RESET
+} stepper_core_cmd_kind_t;
+
+typedef enum {
+    STEPPER_RESULT_NONE = 0,
+    STEPPER_RESULT_OK_MOVE,
+    STEPPER_RESULT_OK_MOVE_ZERO,
+    STEPPER_RESULT_OK_HOMING,
+    STEPPER_RESULT_OK_STOPPING,
+    STEPPER_RESULT_OK_IDLE,
+    STEPPER_RESULT_OK_SET,
+    STEPPER_RESULT_OK_GET,
+    STEPPER_RESULT_OK_STATUS,
+    STEPPER_RESULT_OK_CLEARFAULT,
+    STEPPER_RESULT_OK_RESET,
+    STEPPER_RESULT_ERR_SYNTAX,
+    STEPPER_RESULT_ERR_UNKNOWN,
+    STEPPER_RESULT_ERR_RANGE,
+    STEPPER_RESULT_ERR_BUSY,
+    STEPPER_RESULT_ERR_FAULT,
+    STEPPER_RESULT_ERR_POSITION
+} stepper_core_result_code_t;
+
+typedef struct {
+    stepper_core_cmd_kind_t kind;
+    int param_id;
+    int64_t value;
+    stepper_core_result_code_t pending_error;
+} stepper_core_parsed_command_t;
+
+typedef struct {
+    stepper_core_result_code_t code;
+    int param_id;
+    int64_t value;
+    uint8_t state;
+    uint8_t faults;
+    bool position_valid;
+    int32_t position;
+    uint64_t step_count;
+    uint32_t last_interval_us;
+    uint32_t late_count;
+    uint32_t late_max;
+} stepper_core_result_t;
+
 void stepper_core_init(stepper_core_t *core);
+void stepper_core_abort(stepper_core_t *core);
+bool stepper_core_driver_should_disable(uint8_t state, uint8_t faults);
+bool stepper_core_motion_preflight(const stepper_core_t *core, const char *line);
+bool stepper_core_motion_preflight_parsed(
+    const stepper_core_t *core, const stepper_core_parsed_command_t *command);
+bool stepper_core_parse_command(const char *line,
+                                stepper_core_parsed_command_t *command,
+                                char *reply, size_t reply_size);
+void stepper_core_apply_command(stepper_core_t *core,
+                                const stepper_core_parsed_command_t *command,
+                                stepper_core_result_t *result);
+void stepper_core_format_reply(const stepper_core_parsed_command_t *command,
+                               const stepper_core_result_t *result,
+                               char *reply, size_t reply_size);
 void stepper_core_command(stepper_core_t *core, const char *line,
                           char *reply, size_t reply_size);
 

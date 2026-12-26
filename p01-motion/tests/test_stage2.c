@@ -797,7 +797,7 @@ static long long default_value(const char *name)
     if (strcmp(name, "DRYRUN") == 0) return 0;
     if (strcmp(name, "HOMESPEED") == 0) return 100;
     if (strcmp(name, "HOMEBACKOFF") == 0) return 50;
-    if (strcmp(name, "HOMELIMIT") == 0) return 100000;
+    if (strcmp(name, "HOMELIMIT") == 0) return 70000;
     if (strcmp(name, "HOMEDIR") == 0) return -1;
     if (strcmp(name, "LIMITEN") == 0) return 1;
     if (strcmp(name, "LATETHRESH") == 0) return 10;

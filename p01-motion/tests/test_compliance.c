@@ -284,7 +284,7 @@ static void test_reset_microstep(void)
     (void)send_expect("GET DRYRUN", "OK DRYRUN 0", "reset");
     (void)send_expect("GET HOMESPEED", "OK HOMESPEED 100", "reset");
     (void)send_expect("GET HOMEBACKOFF", "OK HOMEBACKOFF 50", "reset");
-    (void)send_expect("GET HOMELIMIT", "OK HOMELIMIT 100000", "reset");
+    (void)send_expect("GET HOMELIMIT", "OK HOMELIMIT 70000", "reset");
     (void)send_expect("GET HOMEDIR", "OK HOMEDIR -1", "reset");
     (void)send_expect("GET LIMITEN", "OK LIMITEN 1", "reset");
 

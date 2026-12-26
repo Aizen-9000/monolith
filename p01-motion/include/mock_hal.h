@@ -33,6 +33,8 @@ void mock_hal_inject_kind_latency_repeat(uint8_t kind, uint32_t extra_delay_us,
 void mock_hal_inject_kind_latency_every(uint8_t kind, uint32_t extra_delay_us);
 void mock_hal_clear_kind_latency(uint8_t kind);
 void mock_hal_clear_latencies(void);
+void mock_hal_set_alarm_pool_entries(uint32_t entries);
+uint32_t mock_hal_alarm_pool_failures(void);
 void mock_hal_set_write_delay_us(uint8_t kind, uint32_t delay_us);
 bool mock_hal_has_pending(void);
 uint64_t mock_hal_next_event_us64(void);

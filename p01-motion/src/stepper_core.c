@@ -77,6 +77,14 @@ static bool has_blocking_fault(const stepper_core_t *core)
                             STEPPER_FAULT_HOMING_FAILED)) != 0U;
 }
 
+bool stepper_core_driver_should_disable(uint8_t state, uint8_t faults)
+{
+    return (state == (uint8_t)ST_IDLE) ||
+           ((faults & (STEPPER_FAULT_LIMIT_HIT |
+                       STEPPER_FAULT_PULSE_TOO_SHORT |
+                       STEPPER_FAULT_HOMING_FAILED)) != 0U);
+}
+
 static bool limit_read_asserted(const stepper_core_t *core)
 {
     uint32_t raw_high = hal_limit_read() & HAL_LIMIT_CHANNEL_MASK;
@@ -174,7 +182,7 @@ static void set_defaults(stepper_core_t *core)
     core->dry_run = 0U;
     core->home_speed = 100U;
     core->home_backoff = 50U;
-    core->home_limit = 100000U;
+    core->home_limit = 70000U;
     core->home_dir = (int8_t)-1;
     core->limit_en = 1U;
     core->late_thresh = 10U;
@@ -186,6 +194,7 @@ static void reset_core_state(stepper_core_t *core)
     hal_cancel_schedule();
     memset(core, 0, sizeof(*core));
     set_defaults(core);
+    core->position_valid = true;
     core->state = (uint8_t)ST_IDLE;
     core->event_kind = (uint8_t)EV_NONE;
     core->profile_mode = (uint8_t)PM_NORMAL;
@@ -194,6 +203,30 @@ static void reset_core_state(stepper_core_t *core)
     hal_step_write(false);
     hal_dir_write(false);
     hal_microstep_write(core->microstep);
+}
+
+void stepper_core_abort(stepper_core_t *core)
+{
+    if (core == NULL) {
+        return;
+    }
+    hal_cancel_schedule();
+    core->profile_active = false;
+    core->decel_active = false;
+    core->homing_active = false;
+    core->stop_requested = false;
+    core->event_kind = (uint8_t)EV_NONE;
+    core->startup_stage = 0U;
+    core->startup_home_pending = false;
+    core->pending_dir_level = false;
+    core->profile_mode = (uint8_t)PM_NORMAL;
+    core->state = (uint8_t)ST_IDLE;
+    core->faults = 0U;
+    core->position_valid = false;
+    if (core->step_high) {
+        hal_step_write(false);
+    }
+    core->step_high = false;
 }
 
 /* Restoring digit-by-digit integer square root returning Q16.16. */
@@ -542,6 +575,7 @@ static void homing_after_pulse(stepper_core_t *core)
                 enter_fault(core, (uint8_t)STEPPER_FAULT_HOMING_FAILED);
             } else {
                 core->position = 0;
+                core->position_valid = true;
                 enter_idle(core);
             }
         } else {
@@ -1028,6 +1062,45 @@ static bool set_param_value(stepper_core_t *core, int id, int64_t value)
     }
 }
 
+static bool static_param_valid(int id, int64_t value)
+{
+    switch (id) {
+    case P_SPEED:
+        return (value >= 1) && (value <= 4000);
+    case P_ACCEL:
+        return (value >= 1) && (value <= 100000);
+    case P_PULSE:
+        return (value >= 1) && (value <= 1000);
+    case P_DIRSETUP:
+        return (value >= 1) && (value <= 1000);
+    case P_DIRHOLD:
+        return (value >= 1) && (value <= 1000);
+    case P_DIRINV:
+        return (value == 0) || (value == 1);
+    case P_MICROSTEP:
+        return (value == 1) || (value == 2) || (value == 4) ||
+               (value == 8) || (value == 16);
+    case P_DRYRUN:
+        return (value == 0) || (value == 1);
+    case P_HOMESPEED:
+        return (value >= 1) && (value <= 1000);
+    case P_HOMEBACKOFF:
+        return (value >= 0) && (value <= 100000);
+    case P_HOMELIMIT:
+        return (value >= 70000) && (value <= 1000000);
+    case P_HOMEDIR:
+        return (value == -1) || (value == 1);
+    case P_LIMITEN:
+        return (value == 0) || (value == 1);
+    case P_LATETHRESH:
+        return (value >= 0) && (value <= 1000000);
+    case P_LIMITPOL:
+        return (value == 0) || (value == 1);
+    default:
+        return false;
+    }
+}
+
 static const char *state_name(uint8_t state)
 {
     switch (state) {
@@ -1054,22 +1127,18 @@ void stepper_core_init(stepper_core_t *core)
     reset_core_state(core);
 }
 
-void stepper_core_command(stepper_core_t *core, const char *line,
-                          char *reply, size_t reply_size)
+static bool tokenize_command(const char *line, char *buffer,
+                             size_t buffer_size, char *tokens[],
+                             int max_tokens, int *token_count)
 {
-    char buffer[66];
-    char *tokens[8];
-    int token_count = 0;
     size_t len;
     char *cursor;
+    int count = 0;
 
-    if ((reply != NULL) && (reply_size > 0U)) {
-        reply[0] = '\0';
+    if ((line == NULL) || (buffer == NULL) || (buffer_size == 0U) ||
+        (tokens == NULL) || (token_count == NULL) || (max_tokens < 1)) {
+        return false;
     }
-    if ((line == NULL) || (reply == NULL) || (reply_size == 0U)) {
-        return;
-    }
-
     len = strlen(line);
     if ((len > 0U) && (line[len - 1U] == '\n')) {
         len--;
@@ -1077,9 +1146,8 @@ void stepper_core_command(stepper_core_t *core, const char *line,
     if ((len > 0U) && (line[len - 1U] == '\r')) {
         len--;
     }
-    if (len > 64U) {
-        reply_text(reply, reply_size, "ERR SYNTAX");
-        return;
+    if ((len > 64U) || (len >= buffer_size)) {
+        return false;
     }
     memcpy(buffer, line, len);
     buffer[len] = '\0';
@@ -1087,84 +1155,270 @@ void stepper_core_command(stepper_core_t *core, const char *line,
     for (cursor = strtok(buffer, " \t"); cursor != NULL;
          cursor = strtok(NULL, " \t")) {
         size_t i;
-        if (token_count >= 8) {
-            token_count = 9;
+        if (count >= max_tokens) {
+            count = max_tokens + 1;
             break;
         }
         for (i = 0U; cursor[i] != '\0'; ++i) {
             cursor[i] = ascii_upper(cursor[i]);
         }
-        tokens[token_count] = cursor;
-        token_count++;
+        tokens[count] = cursor;
+        count++;
     }
+    *token_count = count;
+    return true;
+}
 
-    if (token_count == 0) {
+bool stepper_core_motion_preflight_parsed(
+    const stepper_core_t *core, const stepper_core_parsed_command_t *command)
+{
+    int64_t new_position;
+
+    if ((core == NULL) || (command == NULL) ||
+        (command->pending_error != STEPPER_RESULT_NONE)) {
+        return false;
+    }
+    if (command->kind == STEPPER_CMD_MOVE) {
+        if (!core->position_valid) {
+            return false;
+        }
+        if (has_blocking_fault(core)) {
+            return false;
+        }
+        if (core->state != (uint8_t)ST_IDLE) {
+            return false;
+        }
+        new_position = (int64_t)core->position + command->value;
+        if ((new_position < (int64_t)INT32_MIN) ||
+            (new_position > (int64_t)INT32_MAX)) {
+            return false;
+        }
+        return command->value != 0;
+    }
+    if (command->kind == STEPPER_CMD_HOME) {
+        if (has_blocking_fault(core)) {
+            return false;
+        }
+        if (core->state != (uint8_t)ST_IDLE) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool stepper_core_motion_preflight(const stepper_core_t *core, const char *line)
+{
+    char dummy[2];
+    stepper_core_parsed_command_t command;
+
+    if ((core == NULL) || (line == NULL)) {
+        return false;
+    }
+    if (!stepper_core_parse_command(line, &command, dummy, sizeof(dummy))) {
+        return false;
+    }
+    return stepper_core_motion_preflight_parsed(core, &command);
+}
+
+static void init_parsed_command(stepper_core_parsed_command_t *command)
+{
+    command->kind = STEPPER_CMD_NONE;
+    command->param_id = 0;
+    command->value = 0;
+    command->pending_error = STEPPER_RESULT_NONE;
+}
+
+bool stepper_core_parse_command(const char *line,
+                                stepper_core_parsed_command_t *command,
+                                char *reply, size_t reply_size)
+{
+    char buffer[66];
+    char *tokens[8];
+    int token_count = 0;
+
+    if ((reply != NULL) && (reply_size > 0U)) {
+        reply[0] = '\0';
+    }
+    if (command == NULL) {
+        return false;
+    }
+    init_parsed_command(command);
+    if ((line == NULL) || (reply == NULL) || (reply_size == 0U)) {
+        return false;
+    }
+    if (!tokenize_command(line, buffer, sizeof(buffer), tokens, 8,
+                          &token_count) ||
+        (token_count == 0)) {
         reply_text(reply, reply_size, "ERR SYNTAX");
-        return;
+        return false;
     }
 
     if (strcmp(tokens[0], "MOVE") == 0) {
-        int64_t target;
-        int64_t new_position;
-        uint32_t dist;
-        int8_t dir;
+        if (token_count != 2) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_MOVE;
+        if (!parse_i64(tokens[1], &command->value) ||
+            (command->value > 1000000) || (command->value < -1000000)) {
+            command->value = 0;
+            command->pending_error = STEPPER_RESULT_ERR_RANGE;
+        }
+        return true;
+    }
+    if (strcmp(tokens[0], "HOME") == 0) {
+        if (token_count != 1) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_HOME;
+        return true;
+    }
+    if (strcmp(tokens[0], "STOP") == 0) {
+        if (token_count != 1) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_STOP;
+        return true;
+    }
+    if (strcmp(tokens[0], "SET") == 0) {
+        int id;
+
+        if (token_count != 3) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_SET;
+        id = find_param(tokens[1]);
+        command->param_id = id;
+        if (id < 0) {
+            command->pending_error = STEPPER_RESULT_ERR_UNKNOWN;
+            return true;
+        }
+        if (!parse_i64(tokens[2], &command->value) ||
+            !static_param_valid(id, command->value)) {
+            command->value = 0;
+            command->pending_error = STEPPER_RESULT_ERR_RANGE;
+        }
+        return true;
+    }
+    if (strcmp(tokens[0], "GET") == 0) {
+        int id;
 
         if (token_count != 2) {
             reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        id = find_param(tokens[1]);
+        if (id < 0) {
+            reply_text(reply, reply_size, "ERR UNKNOWN");
+            return false;
+        }
+        command->kind = STEPPER_CMD_GET;
+        command->param_id = id;
+        return true;
+    }
+    if (strcmp(tokens[0], "STATUS") == 0) {
+        if (token_count != 1) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_STATUS;
+        return true;
+    }
+    if (strcmp(tokens[0], "CLEARFAULT") == 0) {
+        if (token_count != 1) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_CLEARFAULT;
+        return true;
+    }
+    if (strcmp(tokens[0], "RESET") == 0) {
+        if (token_count != 1) {
+            reply_text(reply, reply_size, "ERR SYNTAX");
+            return false;
+        }
+        command->kind = STEPPER_CMD_RESET;
+        return true;
+    }
+    reply_text(reply, reply_size, "ERR UNKNOWN");
+    return false;
+}
+
+void stepper_core_apply_command(stepper_core_t *core,
+                                const stepper_core_parsed_command_t *command,
+                                stepper_core_result_t *result)
+{
+    if (result == NULL) {
+        return;
+    }
+    memset(result, 0, sizeof(*result));
+    result->code = STEPPER_RESULT_ERR_SYNTAX;
+    if ((core == NULL) || (command == NULL)) {
+        return;
+    }
+
+    switch (command->kind) {
+    case STEPPER_CMD_MOVE:
+        if (!core->position_valid) {
+            core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
+            result->code = STEPPER_RESULT_ERR_POSITION;
             return;
         }
         if (has_blocking_fault(core)) {
             core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR FAULT");
+            result->code = STEPPER_RESULT_ERR_FAULT;
             return;
         }
         if (core->state != (uint8_t)ST_IDLE) {
             core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR BUSY");
+            result->code = STEPPER_RESULT_ERR_BUSY;
             return;
         }
-        if (!parse_i64(tokens[1], &target) ||
-            (target > 1000000) || (target < -1000000)) {
+        if (command->pending_error != STEPPER_RESULT_NONE) {
             core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR RANGE");
+            result->code = command->pending_error;
             return;
         }
-        new_position = (int64_t)core->position + target;
-        if ((new_position < (int64_t)INT32_MIN) ||
-            (new_position > (int64_t)INT32_MAX)) {
-            core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR RANGE");
+        {
+            int64_t new_position = (int64_t)core->position + command->value;
+
+            if ((new_position < (int64_t)INT32_MIN) ||
+                (new_position > (int64_t)INT32_MAX)) {
+                core->faults = (uint8_t)(core->faults |
+                                         STEPPER_FAULT_MOVE_REJECTED);
+                result->code = STEPPER_RESULT_ERR_RANGE;
+                return;
+            }
+        }
+        if (command->value == 0) {
+            result->code = STEPPER_RESULT_OK_MOVE_ZERO;
+            result->value = 0;
             return;
         }
-        if (target == 0) {
-            (void)snprintf(reply, reply_size, "OK MOVE 0");
-            return;
-        }
-        dir = (target > 0) ? (int8_t)1 : (int8_t)-1;
-        dist = (target > 0) ? (uint32_t)target : (uint32_t)(-target);
         core->homing_active = false;
         core->startup_home_pending = false;
         limit_filter_reset(core);
         limit_filter_seed(core, hal_time_us());
-        begin_profile(core, dir, dist, core->speed, core->accel,
-                      (uint8_t)PM_NORMAL, true);
-        (void)snprintf(reply, reply_size, "OK MOVE %lld", (long long)target);
+        begin_profile(core, (command->value > 0) ? (int8_t)1 : (int8_t)-1,
+                      (command->value > 0) ? (uint32_t)command->value
+                                           : (uint32_t)(-command->value),
+                      core->speed, core->accel, (uint8_t)PM_NORMAL, true);
+        result->code = STEPPER_RESULT_OK_MOVE;
+        result->value = command->value;
         return;
-    }
-
-    if (strcmp(tokens[0], "HOME") == 0) {
-        if (token_count != 1) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
+    case STEPPER_CMD_HOME:
         if (has_blocking_fault(core)) {
             core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR FAULT");
+            result->code = STEPPER_RESULT_ERR_FAULT;
             return;
         }
         if (core->state != (uint8_t)ST_IDLE) {
             core->faults = (uint8_t)(core->faults | STEPPER_FAULT_MOVE_REJECTED);
-            reply_text(reply, reply_size, "ERR BUSY");
+            result->code = STEPPER_RESULT_ERR_BUSY;
             return;
         }
         core->homing_active = true;
@@ -1177,21 +1431,15 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         limit_filter_reset(core);
         limit_filter_seed(core, hal_time_us());
         schedule_init_sample(core);
-        reply_text(reply, reply_size, "OK HOMING");
+        result->code = STEPPER_RESULT_OK_HOMING;
         return;
-    }
-
-    if (strcmp(tokens[0], "STOP") == 0) {
-        if (token_count != 1) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
+    case STEPPER_CMD_STOP:
         if (!is_motion_state(core->state)) {
-            reply_text(reply, reply_size, "OK IDLE");
+            result->code = STEPPER_RESULT_OK_IDLE;
             return;
         }
         if (core->decel_active) {
-            reply_text(reply, reply_size, "OK STOPPING");
+            result->code = STEPPER_RESULT_OK_STOPPING;
             return;
         }
         if (core->homing_active) {
@@ -1201,7 +1449,7 @@ void stepper_core_command(stepper_core_t *core, const char *line,
             } else {
                 core->stop_requested = true;
             }
-            reply_text(reply, reply_size, "OK STOPPING");
+            result->code = STEPPER_RESULT_OK_STOPPING;
             return;
         }
         if (!core->step_high) {
@@ -1210,82 +1458,47 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         } else {
             core->stop_requested = true;
         }
-        reply_text(reply, reply_size, "OK STOPPING");
+        result->code = STEPPER_RESULT_OK_STOPPING;
         return;
-    }
-
-    if (strcmp(tokens[0], "SET") == 0) {
-        int id;
-        int64_t value;
-
-        if (token_count != 3) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
+    case STEPPER_CMD_SET:
         if (is_motion_state(core->state)) {
-            reply_text(reply, reply_size, "ERR BUSY");
+            result->code = STEPPER_RESULT_ERR_BUSY;
             return;
         }
-        id = find_param(tokens[1]);
-        if (id < 0) {
-            reply_text(reply, reply_size, "ERR UNKNOWN");
+        if (command->pending_error != STEPPER_RESULT_NONE) {
+            result->param_id = command->param_id;
+            result->code = command->pending_error;
             return;
         }
-        if (!parse_i64(tokens[2], &value) ||
-            !set_param_value(core, id, value)) {
-            (void)snprintf(reply, reply_size, "ERR RANGE %s",
-                           param_names[id]);
+        if ((command->param_id < 0) ||
+            !set_param_value(core, command->param_id, command->value)) {
+            result->param_id = command->param_id;
+            result->code = STEPPER_RESULT_ERR_RANGE;
             return;
         }
-        (void)snprintf(reply, reply_size, "OK %s %lld",
-                       param_names[id], (long long)value);
+        result->param_id = command->param_id;
+        result->value = command->value;
+        result->code = STEPPER_RESULT_OK_SET;
         return;
-    }
-
-    if (strcmp(tokens[0], "GET") == 0) {
-        int id;
-
-        if (token_count != 2) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
-        id = find_param(tokens[1]);
-        if (id < 0) {
-            reply_text(reply, reply_size, "ERR UNKNOWN");
-            return;
-        }
-        (void)snprintf(reply, reply_size, "OK %s %lld",
-                       param_names[id],
-                       (long long)get_param_value(core, id));
+    case STEPPER_CMD_GET:
+        result->param_id = command->param_id;
+        result->value = get_param_value(core, command->param_id);
+        result->code = STEPPER_RESULT_OK_GET;
         return;
-    }
-
-    if (strcmp(tokens[0], "STATUS") == 0) {
-        if (token_count != 1) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
-        (void)snprintf(reply, reply_size,
-                       "STATUS state=%s pos=%ld steps=%llu "
-                       "last_interval_us=%lu late=%lu late_max=%lu "
-                       "faults=0x%02x",
-                       state_name(core->state),
-                       (long)core->position,
-                       (unsigned long long)core->step_count,
-                       (unsigned long)core->last_interval_us,
-                       (unsigned long)core->late_count,
-                       (unsigned long)core->late_max,
-                       (unsigned int)core->faults);
+    case STEPPER_CMD_STATUS:
+        result->state = core->state;
+        result->faults = core->faults;
+        result->position_valid = core->position_valid;
+        result->position = core->position;
+        result->step_count = core->step_count;
+        result->last_interval_us = core->last_interval_us;
+        result->late_count = core->late_count;
+        result->late_max = core->late_max;
+        result->code = STEPPER_RESULT_OK_STATUS;
         return;
-    }
-
-    if (strcmp(tokens[0], "CLEARFAULT") == 0) {
-        if (token_count != 1) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
+    case STEPPER_CMD_CLEARFAULT:
         if (is_motion_state(core->state)) {
-            reply_text(reply, reply_size, "ERR BUSY");
+            result->code = STEPPER_RESULT_ERR_BUSY;
             return;
         }
         hal_cancel_schedule();
@@ -1298,23 +1511,147 @@ void stepper_core_command(stepper_core_t *core, const char *line,
         core->startup_stage = 0U;
         core->startup_home_pending = false;
         core->state = (uint8_t)ST_IDLE;
+        result->code = STEPPER_RESULT_OK_CLEARFAULT;
+        return;
+    case STEPPER_CMD_RESET:
+        if (is_motion_state(core->state)) {
+            result->code = STEPPER_RESULT_ERR_BUSY;
+            return;
+        }
+        {
+            bool position_valid = core->position_valid;
+
+            reset_core_state(core);
+            core->position_valid = position_valid;
+        }
+        result->code = STEPPER_RESULT_OK_RESET;
+        return;
+    default:
+        result->code = STEPPER_RESULT_ERR_SYNTAX;
+        return;
+    }
+}
+
+void stepper_core_format_reply(const stepper_core_parsed_command_t *command,
+                               const stepper_core_result_t *result,
+                               char *reply, size_t reply_size)
+{
+    if ((reply != NULL) && (reply_size > 0U)) {
+        reply[0] = '\0';
+    }
+    if ((reply == NULL) || (reply_size == 0U) || (result == NULL)) {
+        return;
+    }
+
+    switch (result->code) {
+    case STEPPER_RESULT_OK_MOVE:
+        (void)snprintf(reply, reply_size, "OK MOVE %lld",
+                       (long long)result->value);
+        return;
+    case STEPPER_RESULT_OK_MOVE_ZERO:
+        reply_text(reply, reply_size, "OK MOVE 0");
+        return;
+    case STEPPER_RESULT_OK_HOMING:
+        reply_text(reply, reply_size, "OK HOMING");
+        return;
+    case STEPPER_RESULT_OK_STOPPING:
+        reply_text(reply, reply_size, "OK STOPPING");
+        return;
+    case STEPPER_RESULT_OK_IDLE:
+        reply_text(reply, reply_size, "OK IDLE");
+        return;
+    case STEPPER_RESULT_OK_SET:
+        if ((result->param_id >= 0) && (result->param_id < (int)P_COUNT)) {
+            (void)snprintf(reply, reply_size, "OK %s %lld",
+                           param_names[result->param_id],
+                           (long long)result->value);
+        } else {
+            reply_text(reply, reply_size, "ERR UNKNOWN");
+        }
+        return;
+    case STEPPER_RESULT_OK_GET:
+        if ((result->param_id >= 0) && (result->param_id < (int)P_COUNT)) {
+            (void)snprintf(reply, reply_size, "OK %s %lld",
+                           param_names[result->param_id],
+                           (long long)result->value);
+        } else {
+            reply_text(reply, reply_size, "ERR UNKNOWN");
+        }
+        return;
+    case STEPPER_RESULT_OK_STATUS:
+        {
+            char pos_text[16];
+
+            if (result->position_valid) {
+                (void)snprintf(pos_text, sizeof(pos_text), "%ld",
+                               (long)result->position);
+            } else {
+                (void)snprintf(pos_text, sizeof(pos_text), "INVALID");
+            }
+            (void)snprintf(reply, reply_size,
+                           "STATUS state=%s pos=%s steps=%llu "
+                           "last_interval_us=%lu late=%lu late_max=%lu "
+                           "faults=0x%02x",
+                           state_name(result->state), pos_text,
+                           (unsigned long long)result->step_count,
+                           (unsigned long)result->last_interval_us,
+                           (unsigned long)result->late_count,
+                           (unsigned long)result->late_max,
+                           (unsigned int)result->faults);
+        }
+        return;
+    case STEPPER_RESULT_OK_CLEARFAULT:
         reply_text(reply, reply_size, "OK");
         return;
-    }
-
-    if (strcmp(tokens[0], "RESET") == 0) {
-        if (token_count != 1) {
-            reply_text(reply, reply_size, "ERR SYNTAX");
-            return;
-        }
-        if (is_motion_state(core->state)) {
-            reply_text(reply, reply_size, "ERR BUSY");
-            return;
-        }
-        reset_core_state(core);
+    case STEPPER_RESULT_OK_RESET:
         reply_text(reply, reply_size, "OK RESET");
         return;
+    case STEPPER_RESULT_ERR_SYNTAX:
+        reply_text(reply, reply_size, "ERR SYNTAX");
+        return;
+    case STEPPER_RESULT_ERR_UNKNOWN:
+        reply_text(reply, reply_size, "ERR UNKNOWN");
+        return;
+    case STEPPER_RESULT_ERR_RANGE:
+        if ((command != NULL) && (command->kind == STEPPER_CMD_SET) &&
+            (result->param_id >= 0) &&
+            (result->param_id < (int)P_COUNT)) {
+            (void)snprintf(reply, reply_size, "ERR RANGE %s",
+                           param_names[result->param_id]);
+        } else {
+            reply_text(reply, reply_size, "ERR RANGE");
+        }
+        return;
+    case STEPPER_RESULT_ERR_BUSY:
+        reply_text(reply, reply_size, "ERR BUSY");
+        return;
+    case STEPPER_RESULT_ERR_FAULT:
+        reply_text(reply, reply_size, "ERR FAULT");
+        return;
+    case STEPPER_RESULT_ERR_POSITION:
+        reply_text(reply, reply_size, "ERR POSITION");
+        return;
+    default:
+        reply_text(reply, reply_size, "ERR UNKNOWN");
+        return;
     }
+}
 
-    reply_text(reply, reply_size, "ERR UNKNOWN");
+void stepper_core_command(stepper_core_t *core, const char *line,
+                          char *reply, size_t reply_size)
+{
+    stepper_core_parsed_command_t command;
+    stepper_core_result_t result;
+
+    if ((reply != NULL) && (reply_size > 0U)) {
+        reply[0] = '\0';
+    }
+    if ((line == NULL) || (reply == NULL) || (reply_size == 0U)) {
+        return;
+    }
+    if (!stepper_core_parse_command(line, &command, reply, reply_size)) {
+        return;
+    }
+    stepper_core_apply_command(core, &command, &result);
+    stepper_core_format_reply(&command, &result, reply, reply_size);
 }

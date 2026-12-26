@@ -156,6 +156,12 @@ MUTATIONS: Tuple[Mutation, ...] = (
         (
             Replacement(
                 "src/stepper_core.c",
+                "    case P_SPEED:\n        return (value >= 1) && (value <= 4000);",
+                "    case P_SPEED:\n        return (value >= 1);",
+                1,
+            ),
+            Replacement(
+                "src/stepper_core.c",
                 """    case P_SPEED:
         if ((value < 1) || (value > 4000)) {
             return false;
@@ -232,10 +238,14 @@ MUTATIONS: Tuple[Mutation, ...] = (
         (
             Replacement(
                 "src/stepper_core.c",
-                """        begin_profile(core, dir, dist, core->speed, core->accel,
-                      (uint8_t)PM_NORMAL, true);""",
-                """        begin_profile(core, dir, dist, 200U, core->accel,
-                      (uint8_t)PM_NORMAL, true);""",
+                """        begin_profile(core, (command->value > 0) ? (int8_t)1 : (int8_t)-1,
+                      (command->value > 0) ? (uint32_t)command->value
+                                           : (uint32_t)(-command->value),
+                      core->speed, core->accel, (uint8_t)PM_NORMAL, true);""",
+                """        begin_profile(core, (command->value > 0) ? (int8_t)1 : (int8_t)-1,
+                      (command->value > 0) ? (uint32_t)command->value
+                                           : (uint32_t)(-command->value),
+                      200U, core->accel, (uint8_t)PM_NORMAL, true);""",
                 1,
             ),
         ),

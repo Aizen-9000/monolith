@@ -22,6 +22,9 @@ static uint64_t mock_pending_target;
 static uint64_t mock_pending_time;
 static uint8_t mock_pending_kind;
 static void (*mock_pending_cb)(uint32_t now_us);
+static bool mock_in_callback;
+static uint32_t mock_pool_entries;
+static uint32_t mock_pool_failures;
 static uint64_t mock_late_next;
 static mock_kind_latency_t mock_latency[MOCK_LATENCY_KINDS];
 
@@ -121,6 +124,9 @@ void mock_hal_reset(void)
     mock_pending_time = 0U;
     mock_pending_kind = 0U;
     mock_pending_cb = NULL;
+    mock_in_callback = false;
+    mock_pool_entries = 0U;
+    mock_pool_failures = 0U;
     mock_late_next = 0U;
     for (i = 0U; i < MOCK_LATENCY_KINDS; ++i) {
         mock_clear_kind_data(i);
@@ -167,9 +173,11 @@ void mock_hal_advance_to(uint64_t target_us)
         cb = mock_pending_cb;
         mock_pending = false;
         mock_pending_cb = NULL;
+        mock_in_callback = true;
         if (cb != NULL) {
             cb((uint32_t)mock_now);
         }
+        mock_in_callback = false;
     }
     if (mock_now < target_us) {
         mock_now = target_us;
@@ -265,6 +273,16 @@ void mock_hal_clear_latencies(void)
     for (i = 0U; i < MOCK_LATENCY_KINDS; ++i) {
         mock_clear_kind_data(i);
     }
+}
+
+void mock_hal_set_alarm_pool_entries(uint32_t entries)
+{
+    mock_pool_entries = entries;
+}
+
+uint32_t mock_hal_alarm_pool_failures(void)
+{
+    return mock_pool_failures;
 }
 
 void mock_hal_set_write_delay_us(uint8_t kind, uint32_t delay_us)
@@ -442,6 +460,19 @@ void hal_schedule_kind_us(uint8_t kind, uint32_t delay_us,
         mock_pending_cb = NULL;
         return;
     }
+    if (mock_pool_entries != 0U) {
+        uint32_t used = (mock_in_callback ? 1U : 0U) +
+                        (mock_pending ? 1U : 0U);
+
+        if (used >= mock_pool_entries) {
+            mock_pending = false;
+            mock_pending_cb = NULL;
+            mock_pool_failures++;
+            return;
+        }
+    }
+    mock_pending = false;
+    mock_pending_cb = NULL;
     mock_late_next = 0U;
     latency += entry->next;
     entry->next = 0U;
