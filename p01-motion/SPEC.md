@@ -37,6 +37,7 @@ this interface may read or write GPIO, timer, or A4988 registers directly.
 | `hal_limit_read(void)` | Return the raw electrical level(s) of the limit input channel(s): bit `i` is `1` when physical channel `i` is electrically high and `0` when low. The core applies `LIMITPOL`; the HAL MUST NOT apply polarity. |
 | `hal_time_us(void)` | Return a free-running unsigned 32-bit microsecond timer. |
 | `hal_schedule_us(uint32_t delay_us, void (*callback)(uint32_t now_us))` | Schedule a one-shot callback for the timer tick `now_us + delay_us`. If that tick has already passed, invoke as soon as possible. Scheduling a new event replaces any pending event. The callback argument is the actual dispatch time. |
+| `hal_schedule_kind_us(uint8_t kind, uint32_t delay_us, void (*callback)(uint32_t now_us))` | Schedule a one-shot callback tagged with `HAL_CB_DIR`, `HAL_CB_STEP_RISE`, `HAL_CB_STEP_FALL`, or `HAL_CB_SAMPLE` for callback-kind-specific latency injection and profiling. Scheduling replaces any pending event. |
 | `hal_cancel_schedule(void)` | Cancel the pending one-shot callback, if any. |
 | `hal_microstep_write(uint8_t microsteps)` | Set MS1, MS2, and MS3 for 1, 2, 4, 8, or 16 microsteps per full step. |
 
@@ -62,6 +63,11 @@ The hardware abstraction layer (HAL) contract is:
   reported and counted as specified in Section 2.4; only a real pulse-width,
   minimum-interval, or DIR setup/hold violation sets the blocking
   `PULSE_TOO_SHORT` fault.
+- The RP2040 firmware allocates a two-entry alarm pool. The Pico SDK invokes an
+  alarm callback before returning the fired entry to the pool's free list, so a
+  callback that schedules its successor cannot rely on reusing the firing entry;
+  one entry is insufficient. If the pool is unavailable, the firmware refuses
+  `MOVE` and `HOME` with `ERR ALARM` and disables the driver (Section 6.4).
 
 When an output is written, the pin-write order is normative:
 
@@ -341,6 +347,10 @@ A `MOVE` is rejected with `ERR RANGE` and sets `MOVE_REJECTED` if:
 A `MOVE` is rejected with `ERR FAULT` and sets `MOVE_REJECTED` if a blocking
 fault is active (see Section 7).
 
+A `MOVE` is rejected with `ERR POSITION` and sets `MOVE_REJECTED` if the
+position is invalid (Section 4.1). `MOVE 0` is also rejected with `ERR POSITION`
+while the position is invalid.
+
 ---
 
 ## 4. Position counter and homing
@@ -362,6 +372,23 @@ fault is active (see Section 7).
   coordinates must be re-established.
 - In dry-run mode, the position counter and step count advance exactly as if
   STEP pulses had been emitted, but no STEP or DIR pin writes occur.
+- The core maintains a `position_valid` flag. Core initialization sets it to
+  true on both host and firmware; the carriage position is then only as good as
+  the operator's manual placement. A firmware that cannot guarantee the
+  carriage is at the assumed position must call the core abort routine during
+  boot, before accepting commands, to mark the position invalid. The flag is
+  set true again only after a successful `HOME`.
+- An abort cancels the pending callback, stops motion, enters `IDLE`, clears
+  faults, drives STEP low if it was high, and sets `position_valid` to false.
+  The last position value is retained only as invalid data.
+- While the position is invalid, `STATUS` reports `pos=INVALID`; `MOVE`
+  (including `MOVE 0`) is rejected with `ERR POSITION` and sets
+  `MOVE_REJECTED`; `HOME` remains available and revalidates the position on
+  successful completion. A failed `HOME` leaves the position invalid.
+- `CLEARFAULT` and `RESET` preserve `position_valid`. If the position was
+  invalid, `STATUS` continues to report `pos=INVALID` and `MOVE` continues to
+  return `ERR POSITION` until a successful `HOME`. `RESET` still restores the
+  internal position counter to zero and restores all other defaults.
 
 ### 4.2 Homing sequence
 
@@ -375,6 +402,9 @@ Preconditions:
   cleared with `CLEARFAULT` before homing.
 - `MOVE_REJECTED` and `LATE_CALLBACK` are informational and do not block
   homing.
+- Position validity is not required. If the position is invalid, `HOME` remains
+  available (subject to the idle and blocking-fault preconditions) and
+  revalidates the position on successful completion.
 
 The homing sequence is:
 
@@ -393,8 +423,9 @@ The homing sequence is:
    switch at `HOMESPEED`, using the normal trapezoidal generator. If the
    debounced state is still asserted after the back-off completes, homing
    fails with `HOMING_FAILED`.
-4. **Set zero.** On successful completion, set `position_steps = 0`. The
-   cumulative `step_count` is not reset.
+4. **Set zero and validate.** On successful completion, set
+   `position_steps = 0` and mark the position valid. The cumulative `step_count`
+   is not reset. A failed `HOME` does not validate the position.
 
 The zero position is therefore the backed-off position, not the switch
 trigger position. `HOME` replies immediately with `OK HOMING`; completion is
@@ -403,8 +434,9 @@ observed through `STATUS` (state returns to `IDLE`) and the fault flags.
 ### 4.3 Switch never triggers
 
 `HOMELIMIT` is the maximum number of approach steps allowed in step 2. Its
-accepted range is 70,000 to 1,000,000 steps: at least 10,000 steps more than
-the 60,000-step nominal full travel. The default is 100,000 steps.
+accepted range is 70,000 to 1,000,000 steps. The nominal full travel is 150 mm
+= 60,000 steps; the 70,000-step floor adds a 10,000-step margin. The default is
+70,000 steps, the smallest accepted value.
 
 - If the approach reaches `HOMELIMIT` steps without a recognised trigger, the
   core stops immediately, sets `HOMING_FAILED`, and remains in `FAULT`.
@@ -571,7 +603,7 @@ power-on.
 | `DRYRUN` | 0 | 0 | 1 | 1 = no pin writes; timing and counters still run |
 | `HOMESPEED` | 100 | 1 | 1000 | steps/s |
 | `HOMEBACKOFF` | 50 | 0 | 100000 | steps |
-| `HOMELIMIT` | 100000 | 70000 | 1000000 | maximum approach steps; must exceed the 60,000-step nominal full travel by at least 10,000 steps |
+| `HOMELIMIT` | 70000 | 70000 | 1000000 | maximum approach steps; nominal 150 mm travel is 60,000 steps, plus a 10,000-step margin |
 | `HOMEDIR` | -1 | -1 | +1 | -1 or +1 |
 | `LIMITEN` | 1 | 0 | 1 | 1 = stop on limit during normal moves |
 | `LATETHRESH` | 10 | 0 | 1000000 | Maximum allowed callback lateness, microseconds; 0 flags any positive lateness |
@@ -580,10 +612,10 @@ power-on.
 The defaults are deliberately conservative: low speed, gentle acceleration,
 short pulses, and 16 microsteps.
 
-`HOMELIMIT` has a numeric floor of 70,000 steps because the nominal full travel
-is 60,000 steps and a 10,000-step margin is required. The default of 100,000
-steps provides a 40,000-step margin. A smaller value is rejected; the core does
-not accept a value and then rely on a separate "unsafe" heuristic.
+`HOMELIMIT` has a numeric floor of 70,000 steps because the nominal 150 mm
+full travel is 60,000 steps and a 10,000-step margin is required. The default
+is 70,000 steps; the maximum is 1,000,000 steps. A smaller value is rejected;
+the core does not accept a value and then rely on a separate "unsafe" heuristic.
 
 ### 6.2 Safety constraints
 
@@ -610,8 +642,9 @@ the position counter. `LIMITPOL` is applied immediately when accepted while
 idle and resets the debounce filter to `unknown`; `LATETHRESH` applies to
 subsequent scheduled callbacks without resetting the counter or `late_max`.
 
-A `MOVE` command is rejected with `ERR RANGE` if its magnitude exceeds
-1,000,000 steps or if the resulting position would overflow `int32_t`.
+A `MOVE` command is rejected with `ERR POSITION` if the position is invalid,
+or with `ERR RANGE` if its magnitude exceeds 1,000,000 steps or if the
+resulting position would overflow `int32_t`.
 
 ### 6.3 Command syntax
 
@@ -628,22 +661,24 @@ progress are observed with `STATUS`.
 | `MOVE <signed_steps>` | `OK MOVE <signed_steps>` | Accepted. |
 | `MOVE <signed_steps>` | `ERR BUSY` | A move or homing operation is active. Sets `MOVE_REJECTED`. |
 | `MOVE <signed_steps>` | `ERR RANGE` | Magnitude or position overflow. Sets `MOVE_REJECTED`. |
+| `MOVE <signed_steps>` | `ERR POSITION` | Position is invalid (Section 4.1). Sets `MOVE_REJECTED`. |
 | `MOVE <signed_steps>` | `ERR FAULT` | Blocking fault active. Sets `MOVE_REJECTED`. |
 | `STOP` | `OK STOPPING` | Decelerate to zero and abandon the target. |
 | `STOP` | `OK IDLE` | Already idle. |
 | `HOME` | `OK HOMING` | Homing started. |
 | `HOME` | `ERR BUSY` | A move or homing operation is active. Sets `MOVE_REJECTED`. |
 | `HOME` | `ERR FAULT` | Blocking fault active. Sets `MOVE_REJECTED`. |
+| any line whose leading token is `MOVE` or `HOME` | `ERR ALARM` | Firmware only: alarm pool unavailable. Firmware-level refusal before core parsing; does not set `MOVE_REJECTED` and leaves core fault bits unchanged. |
 | `SET <PARAM> <value>` | `OK <PARAM> <value>` | Accepted. |
 | `SET <PARAM> <value>` | `ERR RANGE <PARAM>` | Value rejected; old value retained. |
 | `SET <PARAM> <value>` | `ERR BUSY` | Motion active; no change. |
 | `SET <PARAM> <value>` | `ERR UNKNOWN` | Unknown parameter. |
 | `GET <PARAM>` | `OK <PARAM> <value>` | Current value. |
 | `GET <PARAM>` | `ERR UNKNOWN` | Unknown parameter. |
-| `STATUS` | `STATUS state=<state> pos=<n> steps=<n> last_interval_us=<n> late=<n> late_max=<n> faults=0x<hex>` | Telemetry snapshot. `<hex>` is exactly two lower-case hexadecimal digits. |
-| `CLEARFAULT` | `OK` | Clear all fault flags when idle. Preserves `late` and `late_max`. |
+| `STATUS` | `STATUS state=<state> pos=<n> steps=<n> last_interval_us=<n> late=<n> late_max=<n> faults=0x<hex>` | Telemetry snapshot. `<hex>` is exactly two lower-case hexadecimal digits. `pos=` is `INVALID` when the position is invalid. |
+| `CLEARFAULT` | `OK` | Clear all fault flags when idle. Preserves `late`, `late_max`, and position validity. |
 | `CLEARFAULT` | `ERR BUSY` | Motion active. |
-| `RESET` | `OK RESET` | Restore defaults, position 0, step count 0, `late` 0, `late_max` 0, faults cleared. |
+| `RESET` | `OK RESET` | Restore defaults, position 0, step count 0, `late` 0, `late_max` 0, faults cleared. Preserves position validity; an invalid position remains `pos=INVALID` until successful `HOME`. |
 | `RESET` | `ERR BUSY` | Motion active. |
 | any unknown command | `ERR UNKNOWN` | No state change. |
 | malformed command | `ERR SYNTAX` | No state change. |
@@ -691,7 +726,100 @@ Example replies:
 - `SET LIMITPOL 1` -> `OK LIMITPOL 1`
 - `GET LIMITPOL` -> `OK LIMITPOL 1`
 - `STATUS` -> `STATUS state=IDLE pos=0 steps=1234 last_interval_us=0 late=0 late_max=0 faults=0x00`
+- `MOVE 1` with invalid position -> `ERR POSITION`
+- `STATUS` with invalid position -> `STATUS state=IDLE pos=INVALID steps=1234 last_interval_us=0 late=0 late_max=0 faults=0x01`
 - `CLEARFAULT` -> `OK`
+
+### 6.4 Firmware command extensions, heartbeat, and driver policy
+
+The commands and policies in this subsection belong to the RP2040 firmware
+(`pico/main.c`) rather than the portable core parser. They are absent from the
+host-core protocol tests; verification status is listed in Section 9.
+
+#### Alarm-pool availability
+
+A line whose leading token is `MOVE` or `HOME` is refused with `ERR ALARM` and
+the driver is disabled if the firmware alarm pool is unavailable. The firmware
+allocates a two-entry alarm pool. The Pico SDK invokes an alarm callback before
+it returns the fired alarm entry to the pool's free list, so a callback that
+schedules its successor cannot rely on reusing the entry that fired; one entry
+is insufficient.
+
+`ERR ALARM` is a firmware-level refusal: it does not invoke the core command
+parser, does not set `MOVE_REJECTED`, and leaves core fault bits unchanged
+(Section 6.3 records this firmware-only reply).
+
+- Host-tested (`test_alarm_pool`): a one-entry pool fails to complete a move
+  with a scheduling failure, while a two-entry pool completes it with zero
+  scheduling failures.
+- Firmware-only/untested: the `ERR ALARM` refusal and driver-disable path when
+  the firmware alarm pool is unavailable.
+
+#### Firmware-local commands
+
+| Command | Reply | Notes |
+| --- | --- | --- |
+| `KEEPALIVE` | `OK KEEPALIVE` | Resets the firmware inactivity/heartbeat timer. Extra tokens reply `ERR SYNTAX`. |
+| `SET HEARTBEAT <ms>` | `OK HEARTBEAT <ms>` | `0 <= ms <= 3600000`; default `2000` ms. `0` disables heartbeat timeout. Out-of-range replies `ERR RANGE`; invalid syntax replies `ERR SYNTAX`. The setting is firmware RAM state and is not restored by core `RESET`. |
+| `GET HEARTBEAT` | `OK HEARTBEAT <ms>` | Current heartbeat setting. |
+| `PROFILE` | `PROFILE steps=<n> alarms=<n> late_alarms=<n> ...` | Firmware maintenance command; no arguments; requires `IDLE`; runs a 200-step dry-run at `SPEED` 4000, `ACCEL` 100000, `PULSE` 2, and `LIMITEN` 0, restores the saved core state, and reports `next_*`, `callback_*`, and `critical_*` timing statistics. Errors: `ERR SYNTAX`, `ERR BUSY`, `ERR PROFILE`, `ERR PROFILE DISCONNECT`, `ERR PROFILE TIMEOUT`. |
+
+Heartbeat behavior:
+
+- Heartbeat supervision is active only while USB is connected and the driver is
+  enabled. If `heartbeat_ms` is nonzero and no full input line has been received
+  for `heartbeat_ms` milliseconds while the driver is enabled, the firmware
+  dispatches `STOP`, applies the driver policy, prints the `STOP` reply, and
+  suppresses repeated heartbeats until another input line arrives. Any received
+  line, including `KEEPALIVE`, resets the inactivity timer.
+- When the driver is disabled, the firmware does not dispatch heartbeat `STOP`;
+  elapsed inactivity is ignored until the driver is enabled again, and the line
+  that starts the motion refreshes the activity timer.
+- `SET HEARTBEAT 0` disables timeout stops; the maximum is 3,600,000 ms (one
+  hour); the default is 2,000 ms. The setting is firmware RAM state and is not
+  persisted across reboot.
+- A manual terminal session must send `KEEPALIVE` at least once per heartbeat
+  interval during moves that last longer than the heartbeat timeout, or send
+  `SET HEARTBEAT 0` to disable the timeout. Otherwise the firmware will issue
+  `STOP` while the move is in progress.
+- Firmware-only/untested: `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`,
+  and USB-disconnect handling have no host-side test.
+
+USB-disconnect abort:
+
+- On a transition from connected to disconnected, the firmware disables the
+  driver, calls `stepper_core_abort()` under the core lock, drains pending USB
+  input, clears the partial input line, and ignores input until reconnect.
+  Disconnect during the motion enable delay also aborts before the command is
+  applied.
+- Abort behavior follows Section 4.1: state becomes `IDLE`, faults clear,
+  position becomes invalid (`STATUS pos=INVALID`, `MOVE` returns `ERR POSITION`),
+  and a successful `HOME` is required to revalidate the position.
+
+#### Driver enable policy
+
+- The driver is disabled at initialization and whenever the core is `IDLE` or a
+  blocking fault (`LIMIT_HIT`, `PULSE_TOO_SHORT`, `HOMING_FAILED`; mask `0x0E`)
+  is present.
+- The driver is enabled only for a `MOVE` or `HOME` command that has passed parse
+  and motion preflight validation. Malformed, out-of-range, busy,
+  blocking-fault, invalid-position, and zero-length `MOVE` commands do not
+  enable the driver.
+- Before an accepted motion is applied while the driver is disabled, the
+  firmware enables the driver and waits `1000 us` (enable/wake delay), aborting
+  if USB disconnects during the wait. The delay is not repeated when the driver
+  is already enabled.
+- When a motion callback finishes without scheduling a successor, the HAL drives
+  STEP low and disables the driver. After every command the firmware enforces
+  the same idle/blocking-fault policy.
+- Informational faults (`MOVE_REJECTED`, `LATE_CALLBACK`) never disable a moving
+  driver. A rejected `MOVE` while another move is active sets `MOVE_REJECTED`
+  but leaves the running driver enabled.
+- Host-tested: the `state`/`faults` decision table and motion preflight behavior
+  are covered by `test_driver_policy`; invalid-position rejection and
+  driver-disable behavior are additionally covered by `test_abort_position`.
+- Firmware-only/untested: the 1000 us wake delay, physical ENABLE pin behavior,
+  USB-disconnect abort, and heartbeat `STOP` path.
 
 ---
 
@@ -702,7 +830,7 @@ The core reports the following values through `STATUS`:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `state` | enumeration | `IDLE`, `ACCEL`, `CRUISE`, `DECEL`, `HOMING`, or `FAULT` |
-| `pos` | signed 32-bit | Exact signed position in emitted steps |
+| `pos` | signed 32-bit or `INVALID` | Exact signed position in emitted steps, or `INVALID` when the position is invalid |
 | `steps` | unsigned 64-bit | Cumulative STEP rising edges since reset |
 | `last_interval_us` | unsigned 32-bit | Difference between the actual post-write timestamps of the last two STEP rising edges; 0 if fewer than two edges since reset |
 | `late` | unsigned 32-bit | Number of scheduled callbacks whose lateness was strictly greater than `LATETHRESH` since reset; saturates at `UINT32_MAX` |
@@ -712,8 +840,8 @@ The core reports the following values through `STATUS`:
 Fault behaviour:
 
 - `MOVE_REJECTED` is set when a `MOVE` or `HOME` is rejected because of
-  `ERR BUSY`, `ERR RANGE`, or `ERR FAULT`. It is informational and does not by
-  itself block motion.
+  `ERR BUSY`, `ERR RANGE`, or `ERR FAULT`, or when a `MOVE` is rejected because
+  of `ERR POSITION`. It is informational and does not by itself block motion.
 - `LIMIT_HIT` is set when the debounced limit state is asserted during a
   non-homing move with `LIMITEN = 1`. It stops motion and is blocking.
 - `PULSE_TOO_SHORT` is set if the core detects that an actual STEP HIGH or LOW
@@ -737,8 +865,10 @@ stop all motion and prevent new `MOVE` or `HOME` commands until `CLEARFAULT` is
 issued. Informational faults (`MOVE_REJECTED`, `LATE_CALLBACK`, mask `0x11`) do
 not by themselves block motion. `CLEARFAULT` clears all five fault flags
 (including `LATE_CALLBACK`) and returns the state to `IDLE` when no motion is
-active. It preserves `late`, `late_max`, position, step count, `LIMITPOL`, and
-`LATETHRESH`; `RESET` clears `late` and `late_max` and restores defaults.
+active. It preserves `late`, `late_max`, position, position validity, step
+count, `LIMITPOL`, and `LATETHRESH`; `RESET` clears `late` and `late_max` and
+restores defaults, but preserves an invalid position flag so `STATUS` remains
+`pos=INVALID` until successful `HOME`.
 Flags may combine in one callback; no priority ordering is required, and a late
 callback increments `late` even if another flag is set in the same callback.
 
@@ -764,7 +894,7 @@ the test harness; the core itself remains integer-only.
 | 6 | No STEP pulse shorter than the minimum | 1,000,000 random moves, including `PULSE = 1`, `SPEED = 4,000`, and direction reversals, plus latency runs from criterion 11 | Mock records every edge with microsecond timestamps. Require every STEP HIGH and LOW time >= `PULSE` and >= 1 microsecond. Require every DIR setup >= `DIRSETUP` and every DIR hold >= `DIRHOLD`. Pass: zero violations. |
 | 7 | Position counter exact after 1,000,000 random moves | 1,000,000 random commands using a deterministic seed, including accepted moves, zero moves, rejected moves, `STOP`, and homing, plus latency runs from criterion 11 | Maintain an independent `int64_t` reference position and `uint64_t` reference step count. Compare with the core after every accepted move and at the end of each latency run. Require exact equality, no `int32_t` overflow, and no drift. Pass: 100 percent exact. |
 | 8 | Every out-of-limit parameter is rejected | Every parameter at `min-1`, `min`, `max`, and `max+1` using the numeric limits in Section 6.1, including `LATETHRESH` and `LIMITPOL`; all invalid discrete values; non-numeric and overflowing values; all cross-constraint violations; 10,000 random invalid commands | Each must reply with the correct `ERR RANGE` or `ERR SYNTAX`, leave the previous parameter value unchanged, start no motion, and produce no STEP edges. Pass: 100 percent rejected. |
-| 9 | Homing failure is bounded | 100 runs with a switch that never asserts, using `HOMELIMIT` at its default 100,000 and at its minimum 70,000, in each `LIMITPOL` mode | Require the core to stop within `HOMELIMIT + 1` approach steps, set `HOMING_FAILED`, retain the exact emitted position, and refuse further motion until `CLEARFAULT`. Pass: all runs. |
+| 9 | Homing failure is bounded | 100 runs with a switch that never asserts, using `HOMELIMIT` at its default/minimum 70,000 and at 100,000, in each `LIMITPOL` mode | Require the core to stop within `HOMELIMIT + 1` approach steps, set `HOMING_FAILED`, retain the exact emitted position, and refuse further motion until `CLEARFAULT`. Pass: all runs. |
 | 10 | Limit debounce and fail-safe polarity | Bounce sequences shorter than two distinct-time samples and stable transitions across two samples, in initial homing checks, release, approach, back-off, normal moves, and homing failure checks; both `LIMITPOL` modes; normally-closed open and broken-wire conditions; multi-channel masking | A single raw sample must not trigger, release, or fail motion. A transition is accepted only after two consecutive raw samples at distinct `hal_time_us()` values agree. Changing `LIMITPOL` resets the filter to unknown. `LIMITPOL = 1` must treat an open or floating-high normally-closed input as asserted and `HOME` must fail or release safely; one channel must not mask another. Pass: zero false decisions and every accepted transition matches the debounced state. |
 | 11 | Injected callback latency | Deterministic latency injected on DIR, STEP-rise, and STEP-fall callbacks at `0`, `1`, `LATETHRESH`, `LATETHRESH + 1`, `PULSE`, one pulse width, one step interval, and one value larger than a step interval, for short and long moves, STOP deceleration, and homing | With lateness `<= LATETHRESH`: exact final position and step count, no STEP pulse shorter than `PULSE` or 1 microsecond, DIR setup/hold at least their parameters, `late` unchanged, `late_max` records the largest positive lateness, and `LATE_CALLBACK` not set by that callback. With lateness `> LATETHRESH`: `LATE_CALLBACK` set, `late` incremented once per late callback, `late_max` records the largest lateness, and motion/homing/STOP outcome is unchanged unless a real pulse-width or interval violation also sets blocking `PULSE_TOO_SHORT`. Recovery after `CLEARFAULT` works, with `late` and `late_max` preserved. Assert exact position and step count; do not apply the timing tolerances of criteria 2 and 4 to latency runs. Pass: all injected runs. |
 
@@ -802,6 +932,19 @@ deterministic callback latency and are separate from the baseline.
 - The mock timer can inject late callbacks to verify `LATE_CALLBACK`, `late`,
   `late_max`, and independent `PULSE_TOO_SHORT` detection.
 - Tests are deterministic and repeatable on a PC.
+
+Verification status of the post-review behaviour:
+
+| Behaviour | Status |
+| --- | --- |
+| `HOMELIMIT` default 70,000, range 70,000 to 1,000,000, and bounded homing | Host-tested: `test_stage2`, `test_compliance`, `test_abort_position` |
+| Position validity: abort makes position `INVALID`, `STATUS pos=INVALID`, `MOVE` returns `ERR POSITION`, `HOME` revalidates, `RESET` preserves invalidity | Host-tested: `test_abort_position` |
+| `ERR ALARM` and driver disable when alarm pool unavailable | Firmware-only/untested; alarm-pool capacity host-tested by `test_alarm_pool` (one entry fails, two entries pass) |
+| `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`, USB-disconnect abort | Firmware-only/untested; no host test |
+| Driver enable policy (decision table and motion preflight) | Host-tested: `test_driver_policy`; invalid-position rejection also `test_abort_position` |
+| 1000 us driver enable/wake delay | Firmware-only/untested |
+| `PROFILE` command | Firmware-only/untested |
+| New `STATUS` fields | None; existing fields remain as listed in Section 7 |
 
 `tests/stage3_runner.c` and `tests/reference_stage3.py` remain zero-latency
 only: their reference timing model assumes exact scheduled ticks and does not
@@ -851,6 +994,7 @@ script); they must not be copied from code output.
 | (d) Limit polarity | Existing tests at default `LIMITPOL = 0` using `mock_hal_set_limit` keep their behavior; no goldens change from polarity alone. Debounce changes from (c) still apply. `test_stage2.c` and `test_param_matrix.c` parameter tables gain `LIMITPOL`. | `LIMITPOL` 0 and 1 for limit-hit and homing, invalid values, idle-only SET, preserved across `CLEARFAULT`, restored by `RESET`, broken/floating-high normally-closed input fails or releases safely, multi-channel no-masking. |
 | (e) Default `PULSE = 10` | `test_compliance.c`: reset expectation `GET PULSE` changes `OK PULSE 2` to `OK PULSE 10`. `test_stage2.c`: `default_value("PULSE")` changes `2` to `10`; parameter-rejection expected `GET PULSE 2` changes to `10` in two places. Timing tests that set `PULSE` explicitly (`test_dir_setup.c`, `test_extremes.c`, `test_timing_sweep.c`, `stage3_runner.c`, `test_pulse_stress.c`, `test_pulse_variation.c`, `test_range_sweep.c`) keep their values. | Default `PULSE` check and explicit `PULSE = 1` case; existing `PULSE = 1` white-box/stress coverage retained. |
 | (f) Mock latency injection and matrix | No existing zero-latency baseline or golden changes except those required by (b)-(e). `test_compliance.c::test_late_callback` is adapted to the new injection API and D2-D7 behavior. `tests/stage3_runner.c` and `tests/reference_stage3.py` receive zero-latency-only comments; their behavior and reference values do not change. | Dedicated latency tests plus latency runs in `test_pulse_stress.c`, `test_position_stress.c`, `test_stop_decel.c`, and `test_compliance.c`; matrix `0`, `1`, `LATETHRESH`, `LATETHRESH + 1`, `PULSE`, one pulse width, one step interval, and one value larger than a step interval; exact position/step count, pulse floor, DIR setup/hold, `late`, `late_max`, informational flag, STOP, homing, and recovery. |
+| (g) Alarm pool, driver policy, position validity, firmware safety | `test_stage2.c` and `test_compliance.c` expect `HOMELIMIT` default `70000`; `test_stage2.c` uses the 70,000 to 1,000,000 range; `test_abort_position.c` adds abort/position-invalid coverage with `RESET` preserving invalidity. | `test_alarm_pool.c` proves one pool entry fails and two pass; `test_driver_policy.c` covers driver-disable decisions and motion preflight; `test_abort_position.c` covers abort, `STATUS pos=INVALID`, `ERR POSITION`, `HOME` revalidation, and `RESET`. Firmware-local `ERR ALARM`, `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`, USB-disconnect abort, 1000 us wake delay, and `PROFILE` remain firmware-only/untested. |
 
 The following existing tests are expected to keep their zero-latency timing
 goldens unless an amendment above explicitly changes a count: `test_isqrt.c`,
