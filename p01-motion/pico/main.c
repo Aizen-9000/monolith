@@ -3,6 +3,7 @@
 #include "stepper_core.h"
 #include "stepper_hal.h"
 
+#include <hardware/watchdog.h>
 #include <pico/stdio.h>
 #include <pico/stdio_usb.h>
 #include <pico/stdlib.h>
@@ -13,8 +14,29 @@
 #include <string.h>
 
 #define MOTION_ENABLE_DELAY_US 1000U
+#define DRAIN_USB_MAX_CHARS 64U
 #define HEARTBEAT_MAX_MS 3600000U
 #define HEARTBEAT_DEFAULT_MS 2000U
+/* stdout can wait up to 1000 ms on a mutex plus 500 ms on USB output. */
+#define WATCHDOG_TIMEOUT_MS 3000U
+
+#ifndef P01_MOTION_WATCHDOG
+#define P01_MOTION_WATCHDOG 1
+#endif
+
+static void watchdog_kick(void)
+{
+#if P01_MOTION_WATCHDOG
+    watchdog_update();
+#endif
+}
+
+static void write_stdout_line(const char *text)
+{
+    watchdog_kick();
+    (void)puts(text);
+    watchdog_kick();
+}
 
 static char ascii_upper(char ch)
 {
@@ -100,8 +122,39 @@ static bool command_starts_motion(const char *line)
     return (strcmp(token, "MOVE") == 0) || (strcmp(token, "HOME") == 0);
 }
 
-static bool handle_local_command(const char *line, char *reply,
-                                 size_t reply_size, uint32_t *heartbeat_ms)
+static void format_banner(char *buffer, size_t buffer_size, uint8_t limit_pol,
+                          uint32_t heartbeat_ms, bool include_ok)
+{
+    int written;
+    size_t used;
+
+    written = snprintf(buffer, buffer_size,
+                       "NOTE LIMITPOL=%u HEARTBEAT_MS=%lu",
+                       (unsigned int)limit_pol,
+                       (unsigned long)heartbeat_ms);
+    if ((written < 0) || ((size_t)written >= buffer_size)) {
+        buffer[0] = '\0';
+        return;
+    }
+    used = (size_t)written;
+    if (limit_pol == 0U) {
+        written = snprintf(buffer + used, buffer_size - used,
+                           "\nNOTE LIMITPOL=0 is not fail-safe for a broken "
+                           "normally-closed wire");
+        if ((written < 0) || ((size_t)written >= (buffer_size - used))) {
+            buffer[used] = '\0';
+            return;
+        }
+        used += (size_t)written;
+    }
+    if (include_ok) {
+        (void)snprintf(buffer + used, buffer_size - used, "\nOK BANNER");
+    }
+}
+
+static bool handle_local_command(stepper_core_t *core, const char *line,
+                                 char *reply, size_t reply_size,
+                                 uint32_t *heartbeat_ms)
 {
     char buffer[66];
     char *tokens[4];
@@ -155,6 +208,44 @@ static bool handle_local_command(const char *line, char *reply,
         }
         (void)snprintf(reply, reply_size, "OK HEARTBEAT %lu",
                        (unsigned long)*heartbeat_ms);
+        return true;
+    }
+    if (strcmp(tokens[0], "BANNER") == 0) {
+        uint8_t limit_pol;
+        uint32_t token;
+
+        if (count != 1) {
+            (void)snprintf(reply, reply_size, "ERR SYNTAX");
+            return true;
+        }
+        token = hal_core_lock();
+        limit_pol = core->limit_pol;
+        hal_core_unlock(token);
+        format_banner(reply, reply_size, limit_pol, *heartbeat_ms, true);
+        return true;
+    }
+    if (strcmp(tokens[0], "FORCEVALID") == 0) {
+        stepper_core_result_code_t result;
+        uint32_t token;
+
+        if (count != 1) {
+            (void)snprintf(reply, reply_size, "ERR SYNTAX");
+            return true;
+        }
+        token = hal_core_lock();
+        result = stepper_core_force_valid(core);
+        hal_core_unlock(token);
+        if (result == STEPPER_RESULT_OK_FORCEVALID) {
+            (void)snprintf(reply, reply_size,
+                           "WARN position assumed 0, not homed\n"
+                           "OK FORCEVALID 0");
+        } else if (result == STEPPER_RESULT_ERR_BUSY) {
+            (void)snprintf(reply, reply_size, "ERR BUSY");
+        } else if (result == STEPPER_RESULT_ERR_FAULT) {
+            (void)snprintf(reply, reply_size, "ERR FAULT");
+        } else {
+            (void)snprintf(reply, reply_size, "ERR UNKNOWN");
+        }
         return true;
     }
     return false;
@@ -222,7 +313,14 @@ static void abort_motion(stepper_core_t *core)
 
 static void drain_usb_input(void)
 {
-    while (getchar_timeout_us(0U) != PICO_ERROR_TIMEOUT) {
+    uint32_t count = 0U;
+
+    while (count < DRAIN_USB_MAX_CHARS) {
+        watchdog_kick();
+        if (getchar_timeout_us(0U) == PICO_ERROR_TIMEOUT) {
+            break;
+        }
+        count++;
     }
 }
 
@@ -235,19 +333,27 @@ int main(void)
     uint32_t heartbeat_ms = HEARTBEAT_DEFAULT_MS;
     uint32_t last_activity_us;
     bool heartbeat_stop_sent = false;
-    bool usb_was_connected;
+    bool usb_was_connected = false;
+    bool watchdog_reset_pending = false;
     uint32_t token;
 
     hal_rp2040_init();
     stdio_init_all();
     token = hal_core_lock();
     stepper_core_init(&core);
+    stepper_core_abort(&core);
     hal_core_unlock(token);
     last_activity_us = hal_time_us();
-    usb_was_connected = stdio_usb_connected();
+#if P01_MOTION_WATCHDOG
+    watchdog_reset_pending = watchdog_enable_caused_reboot();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+#endif
 
     for (;;) {
-        bool connected = stdio_usb_connected();
+        bool connected;
+
+        watchdog_kick();
+        connected = stdio_usb_connected();
 
         if (!connected) {
             if (usb_was_connected) {
@@ -261,7 +367,22 @@ int main(void)
             tight_loop_contents();
             continue;
         }
-        usb_was_connected = true;
+        if (!usb_was_connected) {
+            uint8_t limit_pol;
+
+            len = 0U;
+            if (watchdog_reset_pending) {
+                write_stdout_line("NOTE reset by watchdog");
+                watchdog_reset_pending = false;
+            }
+            token = hal_core_lock();
+            limit_pol = core.limit_pol;
+            hal_core_unlock(token);
+            format_banner(reply, sizeof(reply), limit_pol, heartbeat_ms,
+                          false);
+            write_stdout_line(reply);
+            usb_was_connected = true;
+        }
 
         if ((heartbeat_ms != 0U) && hal_driver_enabled() &&
             !heartbeat_stop_sent) {
@@ -274,8 +395,8 @@ int main(void)
                 dispatch_core_command(&core, "STOP", heartbeat_reply,
                                       sizeof(heartbeat_reply));
                 enforce_driver_state(&core);
-                printf("%s\n", heartbeat_reply);
-                fflush(stdout);
+                len = 0U;
+                write_stdout_line(heartbeat_reply);
                 heartbeat_stop_sent = true;
             }
         }
@@ -294,20 +415,18 @@ int main(void)
                 line[len] = '\0';
                 last_activity_us = hal_time_us();
                 heartbeat_stop_sent = false;
-                if (handle_local_command(line, reply, sizeof(reply),
+                if (handle_local_command(&core, line, reply, sizeof(reply),
                                          &heartbeat_ms)) {
                     enforce_driver_state(&core);
-                    printf("%s\n", reply);
-                    fflush(stdout);
                     len = 0U;
+                    write_stdout_line(reply);
                     continue;
                 }
                 if (command_starts_motion(line) && !hal_alarm_pool_ready()) {
                     hal_driver_disable();
                     (void)snprintf(reply, sizeof(reply), "ERR ALARM");
-                    printf("%s\n", reply);
-                    fflush(stdout);
                     len = 0U;
+                    write_stdout_line(reply);
                     continue;
                 }
                 if (!profile_try_handle(&core, line, reply, sizeof(reply))) {
@@ -316,6 +435,8 @@ int main(void)
 
                     if (stepper_core_parse_command(line, &command, reply,
                                                    sizeof(reply))) {
+                        bool alarm_failed = false;
+
                         if (command_starts_motion(line) &&
                             motion_preflight_parsed(&core, &command) &&
                             !hal_driver_enabled()) {
@@ -345,9 +466,20 @@ int main(void)
                         }
                         token = hal_core_lock();
                         stepper_core_apply_command(&core, &command, &result);
+                        if (((result.code == STEPPER_RESULT_OK_MOVE) ||
+                             (result.code == STEPPER_RESULT_OK_HOMING)) &&
+                            !hal_alarm_scheduled()) {
+                            stepper_core_abort(&core);
+                            alarm_failed = true;
+                        }
                         hal_core_unlock(token);
-                        stepper_core_format_reply(&command, &result, reply,
-                                                  sizeof(reply));
+                        if (alarm_failed) {
+                            hal_driver_disable();
+                            (void)snprintf(reply, sizeof(reply), "ERR ALARM");
+                        } else {
+                            stepper_core_format_reply(&command, &result, reply,
+                                                      sizeof(reply));
+                        }
                     }
                 }
                 if (!stdio_usb_connected()) {
@@ -356,10 +488,9 @@ int main(void)
                     len = 0U;
                     continue;
                 }
-                printf("%s\n", reply);
-                fflush(stdout);
-                enforce_driver_state(&core);
                 len = 0U;
+                write_stdout_line(reply);
+                enforce_driver_state(&core);
                 continue;
             }
             if (len < 65U) {

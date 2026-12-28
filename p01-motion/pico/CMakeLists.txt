@@ -11,6 +11,7 @@ project(p01_motion C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(PICO_BOARD pico CACHE STRING "Pico board")
+option(P01_MOTION_WATCHDOG "Enable the RP2040 hardware watchdog" ON)
 
 pico_sdk_init()
 
@@ -33,9 +34,16 @@ pico_add_linker_script_override_path(p01_motion ${CMAKE_CURRENT_LIST_DIR}/linker
 
 target_compile_options(p01_motion PRIVATE -Wall -Wextra)
 
+if (P01_MOTION_WATCHDOG)
+    target_compile_definitions(p01_motion PRIVATE P01_MOTION_WATCHDOG=1)
+else()
+    target_compile_definitions(p01_motion PRIVATE P01_MOTION_WATCHDOG=0)
+endif()
+
 target_link_libraries(p01_motion PRIVATE
     pico_stdlib
     pico_stdio_usb
+    hardware_watchdog
 )
 
 pico_enable_stdio_usb(p01_motion 1)

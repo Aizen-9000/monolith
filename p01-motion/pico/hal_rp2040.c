@@ -11,6 +11,9 @@
 
 #define HAL_ALARM_POOL_ENTRIES 2U
 
+_Static_assert(HAL_ALARM_POOL_ENTRIES >= 2U,
+               "HAL alarm pool requires at least two entries");
+
 static alarm_pool_t *hal_alarm_pool;
 static alarm_id_t hal_pending_alarm;
 static void (*hal_pending_callback)(uint32_t now_us);
@@ -67,6 +70,11 @@ bool __not_in_flash_func(hal_driver_enabled)(void)
 bool __not_in_flash_func(hal_alarm_pool_ready)(void)
 {
     return hal_alarm_pool != NULL;
+}
+
+bool __not_in_flash_func(hal_alarm_scheduled)(void)
+{
+    return hal_pending_alarm > 0;
 }
 
 uint32_t __not_in_flash_func(hal_core_lock)(void)

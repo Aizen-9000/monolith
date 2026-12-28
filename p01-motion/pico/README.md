@@ -21,7 +21,8 @@ used for this project are in [BUILD.md](BUILD.md).
 - **Wait before the first step.** When motion starts with the driver currently
   disabled, firmware enables the driver and waits at least 1000 microseconds
   before dispatching the command to the core. The wait is aborted if USB
-  disconnects.
+  disconnects. If the first alarm cannot be scheduled after dispatching the
+  motion, firmware aborts the core, disables the driver, and replies `ERR ALARM`.
 - **Limit inputs use internal pull-ups.** `PIN_LIMIT_A` and `PIN_LIMIT_B` are
   inputs with pull-ups enabled; the switches are expected to pull them low when
   asserted.
@@ -38,11 +39,49 @@ used for this project are in [BUILD.md](BUILD.md).
   (`STATUS` reports `pos=INVALID`); `MOVE` replies `ERR POSITION` until a
   `HOME` completes successfully. Any partially received command line and
   buffered USB input are discarded.
-- USB input is ignored and drained while disconnected. After reconnection, the
-  input line starts empty. The driver remains disabled until the next valid
-  motion command.
+- USB input is ignored and drained while disconnected in bounded calls of at
+  most 64 characters, kicking the watchdog inside the drain loop. After
+  reconnection, the input line starts empty. The driver remains disabled until
+  the next valid motion command.
+- On the first USB connection and on every reconnection, firmware prints the
+  banner facts as `NOTE` lines: `NOTE LIMITPOL=<value> HEARTBEAT_MS=<ms>` and,
+  when `LIMITPOL=0`, `NOTE LIMITPOL=0 is not fail-safe for a broken
+  normally-closed wire`. The local `BANNER` command repeats the current facts
+  as `NOTE` lines followed by `OK BANNER`.
 - `hal_cancel_schedule()` always leaves `STEP` low, including when called by
   the core or by the abort path.
+
+## Watchdog
+
+Firmware enables the RP2040 hardware watchdog after core initialization and
+the boot abort, with a 3000 ms timeout and debug pauses enabled
+(`watchdog_enable(3000, true)`). The main loop kicks it once per iteration,
+before and after every stdout line, and inside the bounded USB drain loop. The
+`PROFILE` busy loop kicks it once per iteration. Other blocking waits do not
+kick the watchdog, so a wait or hang that does not return within the timeout
+resets the MCU.
+
+If the watchdog expires, the chip resets. The boot sequence still starts with
+`hal_rp2040_init()`, which drives `ENABLE` inactive before enabling the output
+driver, and then marks the position invalid with `stepper_core_abort()`. The
+driver therefore remains disabled and the position is `INVALID` until a valid
+motion command and a successful `HOME` (or `FORCEVALID`). The external pull-up
+on `ENABLE` remains required for the reset and power-up intervals.
+
+- **BOOTSEL:** In the ROM USB bootloader the application firmware is not
+  running, so it neither enables nor kicks the watchdog. A normal power-up or
+  RUN-pin reset into BOOTSEL leaves the watchdog disabled. A watchdog reset
+  while the application is running resets the chip and boots normally from
+  flash.
+- **Debugger:** With `pause_on_debug` enabled the SDK sets `PAUSE_DBG0`,
+  `PAUSE_DBG1`, and `PAUSE_JTAG`. The watchdog pauses while a core is halted by
+  the debugger and resumes when execution continues.
+- **Bench disable:** Configure a separate build with the watchdog disabled:
+  `cmake -S pico -B pico/build-nowatchdog -G Ninja -DP01_MOTION_WATCHDOG=OFF
+  -DCMAKE_BUILD_TYPE=Release`, then build `pico/build-nowatchdog`. This omits
+  both `watchdog_enable()` and the kicks. For a one-off session you can also
+  call `watchdog_disable()` from the debugger, but that does not persist across
+  reset.
 
 ## Heartbeat timeout
 
@@ -62,6 +101,13 @@ and prints the core reply. A new input line clears the sent state. Invalid
 heartbeat values reply with `ERR SYNTAX` or `ERR RANGE` and leave the previous
 value unchanged. These local commands are handled by the firmware and are not
 passed to the core.
+
+## Client requirements
+
+- Read replies continuously; a slow reader makes every `printf` cost up to
+  500 ms and delays the heartbeat.
+- Send `KEEPALIVE` more often than the heartbeat timeout.
+- Ignore lines starting with `WARN` and `NOTE`.
 
 ## Critical-section locking and profiling
 

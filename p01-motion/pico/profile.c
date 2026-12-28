@@ -2,12 +2,17 @@
 #include "hal_rp2040.h"
 #include "stepper_hal.h"
 
+#include <hardware/watchdog.h>
 #include <pico/stdio_usb.h>
 #include <pico/stdlib.h>
 
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifndef P01_MOTION_WATCHDOG
+#define P01_MOTION_WATCHDOG 1
+#endif
 
 #define PROFILE_STEPS 200U
 #define PROFILE_SPEED 4000U
@@ -148,6 +153,9 @@ bool profile_try_handle(stepper_core_t *core, const char *line, char *reply,
 
     deadline = hal_time_us() + PROFILE_TIMEOUT_US;
     for (;;) {
+#if P01_MOTION_WATCHDOG
+        watchdog_update();
+#endif
         if (core_is_idle(core)) {
             break;
         }

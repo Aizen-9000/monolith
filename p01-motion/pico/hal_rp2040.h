@@ -28,6 +28,7 @@ void hal_driver_enable(void);
 void hal_driver_disable(void);
 bool hal_driver_enabled(void);
 bool hal_alarm_pool_ready(void);
+bool hal_alarm_scheduled(void);
 uint32_t hal_core_lock(void);
 void hal_core_unlock(uint32_t token);
 
