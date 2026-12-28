@@ -406,6 +406,8 @@ static void test_exact_targets(void)
     (void)set_ok("ACCEL", 100000);
     (void)set_ok("PULSE", 1);
     (void)set_ok("DRYRUN", 1);
+    check(stepper_core_force_valid(&core) == STEPPER_RESULT_OK_FORCEVALID,
+          "exact targets", "dry-run revalidation failed");
     mock_hal_clear_edges();
     (void)send_expect("MOVE 1000000", "OK MOVE 1000000", "exact targets");
     check(run_until_idle(), "exact targets", "max move did not finish");
@@ -659,17 +661,19 @@ static void test_homing_failures(void)
     check_i64(core.position == -70000, "homing failure", "position",
               core.position, -70000);
     check(core.step_count == 70000U, "homing failure", "step count");
-    (void)send_expect("MOVE 1", "ERR FAULT", "homing failure");
+    (void)send_expect("MOVE 1", "ERR POSITION", "homing failure");
     check(core.faults == (STEPPER_FAULT_HOMING_FAILED |
                           STEPPER_FAULT_MOVE_REJECTED), "homing failure",
           "MOVE_REJECTED not set");
     (void)send_expect("CLEARFAULT", "OK", "homing failure");
     check(core.state == TEST_IDLE, "homing failure", "clear did not idle");
     check(core.faults == 0U, "homing failure", "clear did not clear faults");
-    (void)send_expect("MOVE 1", "OK MOVE 1", "homing failure");
-    check(run_until_idle(), "homing failure", "post-clear move failed");
-    check_i64(core.position == -69999, "homing failure",
-              "post-clear position", core.position, -69999);
+    check(!core.position_valid, "homing failure", "position left valid");
+    (void)send_expect("MOVE 1", "ERR POSITION", "homing failure");
+    check(core.state == TEST_IDLE, "homing failure",
+          "post-clear rejected move left idle");
+    check_i64(core.position == -70000, "homing failure",
+              "post-clear position", core.position, -70000);
 
     reset_all();
     (void)set_ok("HOMEBACKOFF", 0);
@@ -705,6 +709,8 @@ static void test_random_position(void)
     (void)set_ok("ACCEL", 100000);
     (void)set_ok("PULSE", 1);
     (void)set_ok("DRYRUN", 1);
+    check(stepper_core_force_valid(&core) == STEPPER_RESULT_OK_FORCEVALID,
+          "random position", "dry-run revalidation failed");
     mock_hal_clear_edges();
 
     for (i = 0U; i < 1000000U; ++i) {

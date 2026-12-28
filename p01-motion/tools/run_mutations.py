@@ -6,7 +6,7 @@ Run from p01-motion with:
     python tools/run_mutations.py
 
 The script copies src/, include/, and tests/ into a temporary directory,
-applies each of the twenty-four review mutations to a fresh copy, builds every test
+applies each of the twenty-seven review mutations to a fresh copy, builds every test
 program and the stage-3 runner with
 
     -std=c99 -Wall -Wextra -Wpedantic -Wconversion -O2
@@ -429,6 +429,50 @@ MUTATIONS: Tuple[Mutation, ...] = (
     return STEPPER_RESULT_OK_FORCEVALID;""",
                 """    core->position_valid = true;
     return STEPPER_RESULT_OK_FORCEVALID;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "HOME does not invalidate position",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """        core->position_valid = false;
+        core->homing_active = true;""",
+                """        core->homing_active = true;""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "HOME failure leaves position valid",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """static void enter_fault(stepper_core_t *core, uint8_t fault)
+{
+    core->faults = (uint8_t)(core->faults | fault);""",
+                """static void enter_fault(stepper_core_t *core, uint8_t fault)
+{
+    core->faults = (uint8_t)(core->faults | fault);
+    if (fault == (uint8_t)STEPPER_FAULT_HOMING_FAILED) {
+        core->position_valid = true;
+    }""",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "DRYRUN toggle does not invalidate",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """        if ((uint8_t)value != core->dry_run) {
+            core->position_valid = false;
+        }
+        core->dry_run = (uint8_t)value;""",
+                """        core->dry_run = (uint8_t)value;""",
                 1,
             ),
         ),

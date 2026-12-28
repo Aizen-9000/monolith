@@ -161,6 +161,8 @@ int main(void)
     command("SET ACCEL 100000", "OK ACCEL 100000");
     command("SET PULSE 1", "OK PULSE 1");
     command("SET DRYRUN 1", "OK DRYRUN 1");
+    check(stepper_core_force_valid(&core) == STEPPER_RESULT_OK_FORCEVALID,
+          "dry-run revalidation");
     mock_hal_clear_edges();
     command("MOVE 2", "OK MOVE 2");
     run_until_idle();

@@ -88,7 +88,7 @@ static int homing_failure(uint32_t i, int64_t *ref_pos, uint64_t *ref_steps)
     check_equal("home fail", i, *ref_pos, *ref_steps);
 
     (void)command("MOVE 1", reply, sizeof(reply));
-    if (strcmp(reply, "ERR FAULT") != 0) {
+    if (strcmp(reply, "ERR POSITION") != 0) {
         fail("home fail", i, "motion not refused in FAULT");
         return 0;
     }
@@ -97,6 +97,14 @@ static int homing_failure(uint32_t i, int64_t *ref_pos, uint64_t *ref_steps)
     if ((strcmp(reply, "OK") != 0) || (core.state != 0U) ||
         (core.faults != 0U)) {
         fail("home fail", i, "CLEARFAULT failed");
+        return 0;
+    }
+    if (!core.position_valid) {
+        stepper_core_force_valid(&core);
+        *ref_pos = 0;
+        check_equal("home fail revalidate", i, *ref_pos, *ref_steps);
+    } else {
+        fail("home fail", i, "CLEARFAULT left position valid");
         return 0;
     }
     return 1;

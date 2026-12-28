@@ -1023,6 +1023,9 @@ static bool set_param_value(stepper_core_t *core, int id, int64_t value)
         if ((value != 0) && (value != 1)) {
             return false;
         }
+        if ((uint8_t)value != core->dry_run) {
+            core->position_valid = false;
+        }
         core->dry_run = (uint8_t)value;
         return true;
     case P_HOMESPEED:
@@ -1437,6 +1440,7 @@ void stepper_core_apply_command(stepper_core_t *core,
             result->code = STEPPER_RESULT_ERR_BUSY;
             return;
         }
+        core->position_valid = false;
         core->homing_active = true;
         core->profile_active = false;
         core->limit_consec = 0U;

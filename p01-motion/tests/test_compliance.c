@@ -443,6 +443,8 @@ static void test_dryrun_extra(void)
     (void)set_ok("PULSE", 1);
     (void)set_ok("DIRINV", 1);
     (void)set_ok("DRYRUN", 1);
+    check(stepper_core_force_valid(&core) == STEPPER_RESULT_OK_FORCEVALID,
+          "dryrun", "revalidation failed");
     mock_hal_clear_edges();
     (void)send_expect("MOVE 100", "OK MOVE 100", "dryrun");
     check(run_events(), "dryrun", "move did not finish");
@@ -518,6 +520,8 @@ static void test_dryrun_extra(void)
     (void)set_ok("PULSE", 1);
     (void)set_ok("DIRINV", 1);
     (void)set_ok("DRYRUN", 1);
+    check(stepper_core_force_valid(&core) == STEPPER_RESULT_OK_FORCEVALID,
+          "dryrun stop", "revalidation failed");
     mock_hal_clear_edges();
     (void)send_expect("MOVE 100", "OK MOVE 100", "dryrun stop");
     while ((core.state != T_IDLE) && mock_hal_has_pending() &&
