@@ -378,6 +378,13 @@ while the position is invalid.
   carriage is at the assumed position must call the core abort routine during
   boot, before accepting commands, to mark the position invalid. The flag is
   set true again only after a successful `HOME`.
+- Toggling `DRYRUN` (`0` to `1` or `1` to `0`) sets `position_valid` to false.
+  Until a successful `HOME`, `MOVE` (including `MOVE 0`) returns `ERR POSITION`.
+- Accepting a `HOME` command clears `position_valid` immediately, even if the
+  position was valid before the command, and keeps it invalid for the entire
+  homing operation. A failed `HOME` or a `STOP` during `HOME` leaves the
+  position invalid. Only successful completion of `HOME` sets
+  `position_valid` to true again and zeroes the position counter.
 - An abort cancels the pending callback, stops motion, enters `IDLE`, clears
   faults, drives STEP low if it was high, and sets `position_valid` to false.
   The last position value is retained only as invalid data.
@@ -423,9 +430,10 @@ The homing sequence is:
    switch at `HOMESPEED`, using the normal trapezoidal generator. If the
    debounced state is still asserted after the back-off completes, homing
    fails with `HOMING_FAILED`.
-4. **Set zero and validate.** On successful completion, set
-   `position_steps = 0` and mark the position valid. The cumulative `step_count`
-   is not reset. A failed `HOME` does not validate the position.
+4. **Set zero and validate.** `position_valid` is cleared when homing starts
+   (Section 4.1). On successful completion, set `position_steps = 0` and mark
+   the position valid. The cumulative `step_count` is not reset. A failed
+   `HOME` or a `STOP` during `HOME` leaves the position invalid.
 
 The zero position is therefore the backed-off position, not the switch
 trigger position. `HOME` replies immediately with `OK HOMING`; completion is
@@ -645,8 +653,9 @@ is true:
 All `SET` commands are rejected with `ERR BUSY` while a move or homing
 operation is active. Parameter changes take effect at the next move or homing
 operation. `MICROSTEP` is applied immediately while idle, but does not rescale
-the position counter. `LIMITPOL` is applied immediately when accepted while
-idle and resets the debounce filter to `unknown`; `LATETHRESH` applies to
+the position counter. Toggling `DRYRUN` (`0` to `1` or `1` to `0`) invalidates
+the position (Section 4.1). `LIMITPOL` is applied immediately when accepted
+while idle and resets the debounce filter to `unknown`; `LATETHRESH` applies to
 subsequent scheduled callbacks without resetting the counter or `late_max`.
 
 A `MOVE` command is rejected with `ERR POSITION` if the position is invalid,
@@ -675,7 +684,7 @@ progress are observed with `STATUS`.
 | `HOME` | `OK HOMING` | Homing started. |
 | `HOME` | `ERR BUSY` | A move or homing operation is active. Sets `MOVE_REJECTED`. |
 | `HOME` | `ERR FAULT` | Blocking fault active. Sets `MOVE_REJECTED`. |
-| any line whose leading token is `MOVE` or `HOME` | `ERR ALARM` | Firmware only: alarm pool unavailable. Firmware-level refusal before core parsing; does not set `MOVE_REJECTED` and leaves core fault bits unchanged. |
+| any line whose leading token is `MOVE` or `HOME`, including `MOVE 0` | `ERR ALARM` | Firmware-only: alarm pool unavailable. Lexical refusal of any line beginning with `MOVE` or `HOME` before core parsing; does not set `MOVE_REJECTED` and leaves core fault bits unchanged. |
 | `SET <PARAM> <value>` | `OK <PARAM> <value>` | Accepted. |
 | `SET <PARAM> <value>` | `ERR RANGE <PARAM>` | Value rejected; old value retained. |
 | `SET <PARAM> <value>` | `ERR BUSY` | Motion active; no change. |
@@ -751,12 +760,14 @@ is required to make the position valid again.
 
 #### Alarm-pool availability
 
-A line whose leading token is `MOVE` or `HOME` is refused with `ERR ALARM` and
-the driver is disabled if the firmware alarm pool is unavailable. The firmware
-allocates a two-entry alarm pool. The Pico SDK invokes an alarm callback before
-it returns the fired alarm entry to the pool's free list, so a callback that
-schedules its successor cannot rely on reusing the entry that fired; one entry
-is insufficient.
+Any line whose leading command token is `MOVE` or `HOME` (case-insensitive,
+after optional leading whitespace), including `MOVE 0` and malformed lines
+beginning with those tokens, is refused with `ERR ALARM` and the driver is
+disabled if the firmware alarm pool is unavailable. The firmware allocates a
+two-entry alarm pool. The Pico SDK invokes an alarm callback before it returns
+the fired alarm entry to the pool's free list, so a callback that schedules its
+successor cannot rely on reusing the entry that fired; one entry is
+insufficient.
 
 `ERR ALARM` is a firmware-level refusal: it does not invoke the core command
 parser, does not set `MOVE_REJECTED`, and leaves core fault bits unchanged
@@ -765,8 +776,31 @@ parser, does not set `MOVE_REJECTED`, and leaves core fault bits unchanged
 - Host-tested (`test_alarm_pool`): a one-entry pool fails to complete a move
   with a scheduling failure, while a two-entry pool completes it with zero
   scheduling failures.
-- Firmware-only/untested: the `ERR ALARM` refusal and driver-disable path when
-  the firmware alarm pool is unavailable.
+- Firmware-only/untested: the lexical `ERR ALARM` refusal for any line led by
+  `MOVE` or `HOME` (including `MOVE 0`) and the driver-disable path when the
+  firmware alarm pool is unavailable.
+
+#### First-alarm scheduling failure
+
+After `stepper_core_apply_command()` accepts a `MOVE` or `HOME` that requires a
+first alarm (`STEPPER_RESULT_OK_MOVE` or `STEPPER_RESULT_OK_HOMING`), the
+firmware checks whether an alarm is scheduled. If `hal_alarm_scheduled()` is
+false, the firmware calls `stepper_core_abort()` under the core lock, releases
+the lock, disables the driver, and replies `ERR ALARM` instead of the core
+reply. The abort cancels any pending callback, stops motion, enters `IDLE`,
+clears faults, drives STEP low if it was high, and marks the position invalid
+(Section 4.1). `MOVE 0` returns `STEPPER_RESULT_OK_MOVE_ZERO` and schedules no
+alarm, so this first-alarm check does not reject it (but the alarm-pool
+refusal above still applies when the pool is unavailable).
+
+- Host-tested building blocks: `test_alarm_pool` proves a one-entry pool fails
+  to complete a move with a scheduling failure while a two-entry pool completes
+  it with zero scheduling failures; `test_abort_position` covers core abort
+  effects (position invalidation, `MOVE` including `MOVE 0` refused with
+  `ERR POSITION`, `HOME` revalidation, and `RESET` preserving invalidity).
+- Firmware-only/untested: the post-apply `hal_alarm_scheduled()` check, core
+  abort under the core lock, driver disable, and `ERR ALARM` reply when the
+  first alarm cannot be scheduled.
 
 #### Firmware-local commands
 
@@ -779,16 +813,11 @@ parser, does not set `MOVE_REJECTED`, and leaves core fault bits unchanged
 | `FORCEVALID` | `OK FORCEVALID 0` | Firmware-only bench-testing command; untested on a board. The firmware dispatches to `stepper_core_force_valid()`, which accepts only when `IDLE` with no blocking fault (`0x0E`), sets the position counter to `0`, marks the position valid, and leaves faults and all parameters unchanged. On acceptance the firmware prints `WARN position assumed 0, not homed` on its own line before this reply; extra tokens reply `ERR SYNTAX`, active motion replies `ERR BUSY`, and a blocking fault replies `ERR FAULT`. |
 | `PROFILE` | `PROFILE steps=<n> alarms=<n> late_alarms=<n> ...` | Firmware maintenance command; no arguments; requires `IDLE`; runs a 200-step dry-run at `SPEED` 4000, `ACCEL` 100000, `PULSE` 2, and `LIMITEN` 0, restores the saved core state, and reports `next_*`, `callback_*`, and `critical_*` timing statistics. Errors: `ERR SYNTAX`, `ERR BUSY`, `ERR PROFILE`, `ERR PROFILE DISCONNECT`, `ERR PROFILE TIMEOUT`. |
 
-On the first USB connection and on every reconnection, firmware prints the
-current boot-banner facts as `NOTE` lines:
+The connect banner prints the current boot-banner facts as `NOTE` lines:
 `NOTE LIMITPOL=<value> HEARTBEAT_MS=<ms>` and, when `LIMITPOL=0`,
 `NOTE LIMITPOL=0 is not fail-safe for a broken normally-closed wire`. The
 `BANNER` command repeats those current-value `NOTE` lines followed by
 `OK BANNER`.
-
-Firmware-only/untested: on the first USB connection after a watchdog reset,
-firmware also prints `NOTE reset by watchdog` once, and does not repeat it on
-later reconnects.
 
 Clients MUST ignore any line starting with `WARN` or `NOTE` and parse only lines
 starting with `OK`, `ERR`, or `STATUS`. Warnings and notes are separate
@@ -831,6 +860,33 @@ USB-disconnect abort:
 - Abort behavior follows Section 4.1: state becomes `IDLE`, faults clear,
   position becomes invalid (`STATUS pos=INVALID`, `MOVE` returns `ERR POSITION`),
   and a successful `HOME` is required to revalidate the position.
+
+#### Watchdog
+
+The RP2040 firmware enables the hardware watchdog at boot with a 3000 ms
+timeout. `write_stdout_line()` kicks the watchdog before and after every output
+line, and the bounded USB-input drain calls `watchdog_kick()` on each
+iteration; the drain consumes at most 64 characters per call. The main loop
+also kicks the watchdog on every iteration.
+
+The watchdog can be compiled out with `-DP01_MOTION_WATCHDOG=0`; the default is
+`P01_MOTION_WATCHDOG=1`. When compiled out, the watchdog is not enabled and
+`watchdog_kick()` does not call `watchdog_update()`.
+
+The connect sequence runs on the first USB connection and on every
+reconnection, in this order: clear the partial line buffer (`len = 0`),
+discarding any partial input received before the connection transition; print
+`NOTE reset by watchdog` once before the connect banner if the first connection
+follows a watchdog reset and the watchdog is enabled, and do not repeat it on
+later reconnects; then print the connect banner with the current boot-banner
+facts described above. When the watchdog is compiled out, the reset-cause check
+is also compiled out and this note is not emitted. The disconnect path also
+clears the partial line buffer.
+
+- Firmware-only/untested: the 3000 ms watchdog timeout, kick placement before
+  and after every output line, bounded drain, connect/reconnect line-buffer
+  clearing, `NOTE reset by watchdog` line, and `P01_MOTION_WATCHDOG=0`
+  compile-out option have no host-side test.
 
 #### Driver enable policy
 
@@ -975,7 +1031,12 @@ Verification status of the post-review behaviour:
 | --- | --- |
 | `HOMELIMIT` default 70,000, range 70,000 to 1,000,000, and bounded homing | Host-tested: `test_stage2`, `test_compliance`, `test_abort_position` |
 | Position validity: abort makes position `INVALID`, `STATUS pos=INVALID`, `MOVE` returns `ERR POSITION`, `HOME` revalidates, `RESET` preserves invalidity | Host-tested: `test_abort_position` |
-| `ERR ALARM` and driver disable when alarm pool unavailable | Firmware-only/untested; alarm-pool capacity host-tested by `test_alarm_pool` (one entry fails, two entries pass) |
+| Position validity: toggling `DRYRUN` (`0` to `1` or `1` to `0`) invalidates position | Host-tested: `test_position_validity` (`test_dryrun_toggle_invalidates`) |
+| Position validity: `HOME` start invalidates; failed `HOME` or `STOP` during `HOME` leaves position invalid; successful `HOME` revalidates | Host-tested: `test_position_validity` (`test_home_failure_invalidates`, `test_stop_during_home_invalidates`, `test_successful_home_validates`) |
+| `ERR ALARM` for any line led by `MOVE` or `HOME` (including `MOVE 0`) when the alarm pool is unavailable, and driver disable | Firmware-only/untested; alarm-pool capacity host-tested by `test_alarm_pool` (one entry fails, two entries pass) |
+| Core abort, driver disable, and `ERR ALARM` when the first alarm cannot be scheduled after an accepted `MOVE` or `HOME` | Firmware-only/untested; building blocks host-tested by `test_alarm_pool` (pool capacity) and `test_abort_position` (core abort effects) |
+| Watchdog (3000 ms, kicked before and after every output line and in the bounded drain), `NOTE reset by watchdog`, compile-out `-DP01_MOTION_WATCHDOG=0` | Firmware-only/untested; no host test |
+| Line buffer cleared on USB connect and reconnect | Firmware-only/untested; no host test |
 | `KEEPALIVE`, `SET/GET HEARTBEAT`, `BANNER`, first-connect/reconnect banner, heartbeat `STOP`, USB-disconnect abort | Firmware-only/untested; no host test |
 | Boot position invalidation and `FORCEVALID` | Firmware-only/untested: boot abort and firmware command dispatch; core `stepper_core_force_valid()` decision host-tested by `test_force_valid` |
 | Driver enable policy (decision table and motion preflight) | Host-tested: `test_driver_policy`; invalid-position rejection also `test_abort_position` |
@@ -1031,7 +1092,7 @@ script); they must not be copied from code output.
 | (d) Limit polarity | Existing tests at default `LIMITPOL = 0` using `mock_hal_set_limit` keep their behavior; no goldens change from polarity alone. Debounce changes from (c) still apply. `test_stage2.c` and `test_param_matrix.c` parameter tables gain `LIMITPOL`. | `LIMITPOL` 0 and 1 for limit-hit and homing, invalid values, idle-only SET, preserved across `CLEARFAULT`, restored by `RESET`, broken/floating-high normally-closed input fails or releases safely, multi-channel no-masking. |
 | (e) Default `PULSE = 10` | `test_compliance.c`: reset expectation `GET PULSE` changes `OK PULSE 2` to `OK PULSE 10`. `test_stage2.c`: `default_value("PULSE")` changes `2` to `10`; parameter-rejection expected `GET PULSE 2` changes to `10` in two places. Timing tests that set `PULSE` explicitly (`test_dir_setup.c`, `test_extremes.c`, `test_timing_sweep.c`, `stage3_runner.c`, `test_pulse_stress.c`, `test_pulse_variation.c`, `test_range_sweep.c`) keep their values. | Default `PULSE` check and explicit `PULSE = 1` case; existing `PULSE = 1` white-box/stress coverage retained. |
 | (f) Mock latency injection and matrix | No existing zero-latency baseline or golden changes except those required by (b)-(e). `test_compliance.c::test_late_callback` is adapted to the new injection API and D2-D7 behavior. `tests/stage3_runner.c` and `tests/reference_stage3.py` receive zero-latency-only comments; their behavior and reference values do not change. | Dedicated latency tests plus latency runs in `test_pulse_stress.c`, `test_position_stress.c`, `test_stop_decel.c`, and `test_compliance.c`; matrix `0`, `1`, `LATETHRESH`, `LATETHRESH + 1`, `PULSE`, one pulse width, one step interval, and one value larger than a step interval; exact position/step count, pulse floor, DIR setup/hold, `late`, `late_max`, informational flag, STOP, homing, and recovery. |
-| (g) Alarm pool, driver policy, position validity, firmware safety | `test_stage2.c` and `test_compliance.c` expect `HOMELIMIT` default `70000`; `test_stage2.c` uses the 70,000 to 1,000,000 range; `test_abort_position.c` adds abort/position-invalid coverage with `RESET` preserving invalidity. | `test_alarm_pool.c` proves one pool entry fails and two pass; `test_driver_policy.c` covers driver-disable decisions and motion preflight; `test_abort_position.c` covers abort, `STATUS pos=INVALID`, `ERR POSITION`, `HOME` revalidation, and `RESET`. Firmware-local `ERR ALARM`, `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`, USB-disconnect abort, 1000 us wake delay, and `PROFILE` remain firmware-only/untested. |
+| (g) Alarm pool, driver policy, position validity, firmware safety | `test_stage2.c` and `test_compliance.c` expect `HOMELIMIT` default `70000`; `test_stage2.c` uses the 70,000 to 1,000,000 range; `test_abort_position.c` adds abort/position-invalid coverage with `RESET` preserving invalidity. | `test_alarm_pool.c` proves one pool entry fails and two pass; `test_driver_policy.c` covers driver-disable decisions and motion preflight; `test_abort_position.c` covers abort, `STATUS pos=INVALID`, `ERR POSITION`, `HOME` revalidation, and `RESET`; `test_position_validity.c` covers `DRYRUN` toggling, `HOME` start/failure/`STOP` invalidation, and successful `HOME` validation. Firmware-local `ERR ALARM` for leading `MOVE`/`HOME` including `MOVE 0`, first-alarm scheduling-failure abort, watchdog/kick/compile-out/`NOTE reset by watchdog`, connect/reconnect line-buffer clearing, `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`, USB-disconnect abort, 1000 us wake delay, and `PROFILE` remain firmware-only/untested. |
 
 The following existing tests are expected to keep their zero-latency timing
 goldens unless an amendment above explicitly changes a count: `test_isqrt.c`,
