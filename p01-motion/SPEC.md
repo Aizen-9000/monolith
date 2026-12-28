@@ -447,6 +447,13 @@ accepted range is 70,000 to 1,000,000 steps. The nominal full travel is 150 mm
 - The same failure occurs if the switch remains asserted after the initial
   back-off or after the final back-off.
 
+At the default `ACCEL` of 400 steps/s^2, the default `HOMESPEED` of 1000
+steps/s bounds a 70,000-step failed approach to `70000 / 1000 + 1000 / 400 =
+72.5 s` for the trapezoidal profile. Including up to two default 50-step
+triangular back-off phases (`2 * sqrt(50 / 400) = 0.71 s` each), a failed
+homing operation is bounded below 74 s. The previous default of 100 steps/s
+took 700.25 s for the approach alone.
+
 ### 4.4 Limit hit during a normal move
 
 If `LIMITEN` is 1 and the debounced limit state is asserted during a non-homing
@@ -601,7 +608,7 @@ power-on.
 | `DIRINV` | 0 | 0 | 1 | 0 = normal, 1 = invert DIR pin |
 | `MICROSTEP` | 16 | 1 | 16 | One of 1, 2, 4, 8, 16 |
 | `DRYRUN` | 0 | 0 | 1 | 1 = no pin writes; timing and counters still run |
-| `HOMESPEED` | 100 | 1 | 1000 | steps/s |
+| `HOMESPEED` | 1000 | 1 | 1000 | steps/s |
 | `HOMEBACKOFF` | 50 | 0 | 100000 | steps |
 | `HOMELIMIT` | 70000 | 70000 | 1000000 | maximum approach steps; nominal 150 mm travel is 60,000 steps, plus a 10,000-step margin |
 | `HOMEDIR` | -1 | -1 | +1 | -1 or +1 |
@@ -736,6 +743,12 @@ The commands and policies in this subsection belong to the RP2040 firmware
 (`pico/main.c`) rather than the portable core parser. They are absent from the
 host-core protocol tests; verification status is listed in Section 9.
 
+At boot, after core initialization, the firmware calls `stepper_core_abort()`
+before accepting commands. The position is therefore invalid at startup:
+`STATUS` reports `pos=INVALID`, `MOVE` (including `MOVE 0`) returns
+`ERR POSITION`, and a successful `HOME` or the bench-only `FORCEVALID` command
+is required to make the position valid again.
+
 #### Alarm-pool availability
 
 A line whose leading token is `MOVE` or `HOME` is refused with `ERR ALARM` and
@@ -762,7 +775,30 @@ parser, does not set `MOVE_REJECTED`, and leaves core fault bits unchanged
 | `KEEPALIVE` | `OK KEEPALIVE` | Resets the firmware inactivity/heartbeat timer. Extra tokens reply `ERR SYNTAX`. |
 | `SET HEARTBEAT <ms>` | `OK HEARTBEAT <ms>` | `0 <= ms <= 3600000`; default `2000` ms. `0` disables heartbeat timeout. Out-of-range replies `ERR RANGE`; invalid syntax replies `ERR SYNTAX`. The setting is firmware RAM state and is not restored by core `RESET`. |
 | `GET HEARTBEAT` | `OK HEARTBEAT <ms>` | Current heartbeat setting. |
+| `BANNER` | `OK BANNER` | Repeats the current boot-banner facts as `NOTE` lines before the reply. Extra tokens reply `ERR SYNTAX`. |
+| `FORCEVALID` | `OK FORCEVALID 0` | Firmware-only bench-testing command; untested on a board. The firmware dispatches to `stepper_core_force_valid()`, which accepts only when `IDLE` with no blocking fault (`0x0E`), sets the position counter to `0`, marks the position valid, and leaves faults and all parameters unchanged. On acceptance the firmware prints `WARN position assumed 0, not homed` on its own line before this reply; extra tokens reply `ERR SYNTAX`, active motion replies `ERR BUSY`, and a blocking fault replies `ERR FAULT`. |
 | `PROFILE` | `PROFILE steps=<n> alarms=<n> late_alarms=<n> ...` | Firmware maintenance command; no arguments; requires `IDLE`; runs a 200-step dry-run at `SPEED` 4000, `ACCEL` 100000, `PULSE` 2, and `LIMITEN` 0, restores the saved core state, and reports `next_*`, `callback_*`, and `critical_*` timing statistics. Errors: `ERR SYNTAX`, `ERR BUSY`, `ERR PROFILE`, `ERR PROFILE DISCONNECT`, `ERR PROFILE TIMEOUT`. |
+
+On the first USB connection and on every reconnection, firmware prints the
+current boot-banner facts as `NOTE` lines:
+`NOTE LIMITPOL=<value> HEARTBEAT_MS=<ms>` and, when `LIMITPOL=0`,
+`NOTE LIMITPOL=0 is not fail-safe for a broken normally-closed wire`. The
+`BANNER` command repeats those current-value `NOTE` lines followed by
+`OK BANNER`.
+
+Firmware-only/untested: on the first USB connection after a watchdog reset,
+firmware also prints `NOTE reset by watchdog` once, and does not repeat it on
+later reconnects.
+
+Clients MUST ignore any line starting with `WARN` or `NOTE` and parse only lines
+starting with `OK`, `ERR`, or `STATUS`. Warnings and notes are separate
+informational lines (first-connect/reconnect banners and `BANNER` use `NOTE`)
+and are not command replies.
+
+Firmware-only/untested: boot position invalidation, the first-connect/reconnect
+banner, `BANNER`, and the firmware dispatch and warning line for `FORCEVALID`.
+The core decision `stepper_core_force_valid()` is host-tested by
+`test_force_valid`.
 
 Heartbeat behavior:
 
@@ -940,7 +976,8 @@ Verification status of the post-review behaviour:
 | `HOMELIMIT` default 70,000, range 70,000 to 1,000,000, and bounded homing | Host-tested: `test_stage2`, `test_compliance`, `test_abort_position` |
 | Position validity: abort makes position `INVALID`, `STATUS pos=INVALID`, `MOVE` returns `ERR POSITION`, `HOME` revalidates, `RESET` preserves invalidity | Host-tested: `test_abort_position` |
 | `ERR ALARM` and driver disable when alarm pool unavailable | Firmware-only/untested; alarm-pool capacity host-tested by `test_alarm_pool` (one entry fails, two entries pass) |
-| `KEEPALIVE`, `SET/GET HEARTBEAT`, heartbeat `STOP`, USB-disconnect abort | Firmware-only/untested; no host test |
+| `KEEPALIVE`, `SET/GET HEARTBEAT`, `BANNER`, first-connect/reconnect banner, heartbeat `STOP`, USB-disconnect abort | Firmware-only/untested; no host test |
+| Boot position invalidation and `FORCEVALID` | Firmware-only/untested: boot abort and firmware command dispatch; core `stepper_core_force_valid()` decision host-tested by `test_force_valid` |
 | Driver enable policy (decision table and motion preflight) | Host-tested: `test_driver_policy`; invalid-position rejection also `test_abort_position` |
 | 1000 us driver enable/wake delay | Firmware-only/untested |
 | `PROFILE` command | Firmware-only/untested |

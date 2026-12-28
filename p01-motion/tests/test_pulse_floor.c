@@ -2,6 +2,7 @@
 
 #define stepper_core_init internal_core_init
 #define stepper_core_abort internal_core_abort
+#define stepper_core_force_valid internal_core_force_valid
 #define stepper_core_driver_should_disable internal_core_driver_should_disable
 #define stepper_core_motion_preflight internal_core_motion_preflight
 #define stepper_core_motion_preflight_parsed internal_core_motion_preflight_parsed
@@ -12,6 +13,7 @@
 #include "../src/stepper_core.c"
 #undef stepper_core_init
 #undef stepper_core_abort
+#undef stepper_core_force_valid
 #undef stepper_core_driver_should_disable
 #undef stepper_core_motion_preflight
 #undef stepper_core_motion_preflight_parsed

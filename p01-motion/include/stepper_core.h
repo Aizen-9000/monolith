@@ -107,6 +107,7 @@ typedef enum {
     STEPPER_RESULT_OK_STATUS,
     STEPPER_RESULT_OK_CLEARFAULT,
     STEPPER_RESULT_OK_RESET,
+    STEPPER_RESULT_OK_FORCEVALID,
     STEPPER_RESULT_ERR_SYNTAX,
     STEPPER_RESULT_ERR_UNKNOWN,
     STEPPER_RESULT_ERR_RANGE,
@@ -138,6 +139,7 @@ typedef struct {
 
 void stepper_core_init(stepper_core_t *core);
 void stepper_core_abort(stepper_core_t *core);
+stepper_core_result_code_t stepper_core_force_valid(stepper_core_t *core);
 bool stepper_core_driver_should_disable(uint8_t state, uint8_t faults);
 bool stepper_core_motion_preflight(const stepper_core_t *core, const char *line);
 bool stepper_core_motion_preflight_parsed(

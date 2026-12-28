@@ -180,7 +180,7 @@ static void set_defaults(stepper_core_t *core)
     core->dir_inv = 0U;
     core->microstep = 16U;
     core->dry_run = 0U;
-    core->home_speed = 100U;
+    core->home_speed = 1000U;
     core->home_backoff = 50U;
     core->home_limit = 70000U;
     core->home_dir = (int8_t)-1;
@@ -227,6 +227,22 @@ void stepper_core_abort(stepper_core_t *core)
         hal_step_write(false);
     }
     core->step_high = false;
+}
+
+stepper_core_result_code_t stepper_core_force_valid(stepper_core_t *core)
+{
+    if (core == NULL) {
+        return STEPPER_RESULT_ERR_UNKNOWN;
+    }
+    if (has_blocking_fault(core)) {
+        return STEPPER_RESULT_ERR_FAULT;
+    }
+    if (core->state != (uint8_t)ST_IDLE) {
+        return STEPPER_RESULT_ERR_BUSY;
+    }
+    core->position = 0;
+    core->position_valid = true;
+    return STEPPER_RESULT_OK_FORCEVALID;
 }
 
 /* Restoring digit-by-digit integer square root returning Q16.16. */
@@ -1605,6 +1621,9 @@ void stepper_core_format_reply(const stepper_core_parsed_command_t *command,
         return;
     case STEPPER_RESULT_OK_RESET:
         reply_text(reply, reply_size, "OK RESET");
+        return;
+    case STEPPER_RESULT_OK_FORCEVALID:
+        reply_text(reply, reply_size, "OK FORCEVALID 0");
         return;
     case STEPPER_RESULT_ERR_SYNTAX:
         reply_text(reply, reply_size, "ERR SYNTAX");

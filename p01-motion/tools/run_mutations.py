@@ -6,7 +6,7 @@ Run from p01-motion with:
     python tools/run_mutations.py
 
 The script copies src/, include/, and tests/ into a temporary directory,
-applies each of the twenty-two review mutations to a fresh copy, builds every test
+applies each of the twenty-four review mutations to a fresh copy, builds every test
 program and the stage-3 runner with
 
     -std=c99 -Wall -Wextra -Wpedantic -Wconversion -O2
@@ -398,6 +398,37 @@ MUTATIONS: Tuple[Mutation, ...] = (
                 "src/stepper_core.c",
                 "    core->pulse = 10U;",
                 "    core->pulse = 2U;",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "FORCEVALID ignores busy/fault decision",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    if (has_blocking_fault(core)) {
+        return STEPPER_RESULT_ERR_FAULT;
+    }
+    if (core->state != (uint8_t)ST_IDLE) {
+        return STEPPER_RESULT_ERR_BUSY;
+    }
+""",
+                "",
+                1,
+            ),
+        ),
+    ),
+    Mutation(
+        "FORCEVALID does not reset position",
+        (
+            Replacement(
+                "src/stepper_core.c",
+                """    core->position = 0;
+    core->position_valid = true;
+    return STEPPER_RESULT_OK_FORCEVALID;""",
+                """    core->position_valid = true;
+    return STEPPER_RESULT_OK_FORCEVALID;""",
                 1,
             ),
         ),

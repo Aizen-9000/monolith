@@ -795,7 +795,7 @@ static long long default_value(const char *name)
     if (strcmp(name, "DIRINV") == 0) return 0;
     if (strcmp(name, "MICROSTEP") == 0) return 16;
     if (strcmp(name, "DRYRUN") == 0) return 0;
-    if (strcmp(name, "HOMESPEED") == 0) return 100;
+    if (strcmp(name, "HOMESPEED") == 0) return 1000;
     if (strcmp(name, "HOMEBACKOFF") == 0) return 50;
     if (strcmp(name, "HOMELIMIT") == 0) return 70000;
     if (strcmp(name, "HOMEDIR") == 0) return -1;
@@ -867,6 +867,10 @@ static void test_param_rejection(void)
         (void)get_expect(name, cases[i].min, "param accept min");
 
         reset_all();
+        if (strcmp(name, "PULSE") == 0) {
+            (void)set_ok("SPEED", 1);
+            (void)set_ok("HOMESPEED", 1);
+        }
         (void)set_ok(name, cases[i].max);
         (void)get_expect(name, cases[i].max, "param accept max");
 
@@ -899,20 +903,23 @@ static void test_param_rejection(void)
     }
 
     reset_all();
+    (void)set_ok("HOMESPEED", 1);
     (void)set_ok("SPEED", 4000);
     (void)send_expect("SET PULSE 1000", "ERR RANGE PULSE", "param reject");
     (void)get_expect("PULSE", 10, "param reject");
 
     reset_all();
+    (void)set_ok("HOMESPEED", 1);
     (void)set_ok("PULSE", 1000);
     (void)send_expect("SET SPEED 4000", "ERR RANGE SPEED", "param reject");
     (void)get_expect("SPEED", 200, "param reject");
 
     reset_all();
+    (void)set_ok("HOMESPEED", 1);
     (void)set_ok("PULSE", 1000);
     (void)send_expect("SET HOMESPEED 1000", "ERR RANGE HOMESPEED",
                       "param reject");
-    (void)get_expect("HOMESPEED", 100, "param reject");
+    (void)get_expect("HOMESPEED", 1, "param reject");
 
     reset_all();
     (void)set_ok("HOMESPEED", 1000);
