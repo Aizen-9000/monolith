@@ -44,8 +44,9 @@ The p01 specification remains authoritative for all core behaviour, protocol
 syntax, defaults, faults, homing, and timing. The p09 document remains
 authoritative for the error model, error-budget aggregation, reference
 instruments, calibration intent, and resampling rationale. Where those
-documents are silent or ambiguous, this specification adds a proposed rule and
-lists it in Section 8. It does not change either source document.
+documents are silent or ambiguous, this specification adds a rule, lists the
+underlying ambiguity in Section 8, and records its accepted resolution in
+Section 9. It does not change either source document.
 
 ## 1. Shared architecture and conventions
 
@@ -425,7 +426,9 @@ A host test suite MUST verify at least:
 
 Every row in this table is **ASSUMED** and simulated. None is measured. Values
 given by p09 as design assumptions are still assumptions here. The estimator
-tests use these true values unless a scenario explicitly changes them.
+tests use these true values unless a scenario explicitly changes them. The
+defaults are chosen large enough to be measurable in the simulation and are not
+predictions of real hardware.
 
 | Parameter | Default | Meaning / basis |
 | --- | ---: | --- |
@@ -468,7 +471,8 @@ names only the lead and electrical components.
 The default scale values `k_x0 = +400 ppm` and `k_y0 = -250 ppm` are modest
 assumed lead errors, not claims about any screw. `alpha` is the same for both
 axes because p09 writes `k_x(T) = k_x0 + alpha (T-T0)` and says "likewise" for
-Y; a per-axis thermal coefficient is left as a decision.
+Y; a per-axis thermal coefficient is not defined in this baseline (Section 9,
+decision 7).
 
 ### 3.2 True position model
 
@@ -732,7 +736,8 @@ their error and are not silently replaced by interpolated data.
 
 ### 3.6 Sensor and instrument defaults for calibration data
 
-The external instrument model used by the calibration-data generator is:
+The baseline external instrument model used by the calibration-data generator
+is:
 
 | Instrument | Assumed value | Use |
 | --- | ---: | --- |
@@ -744,14 +749,31 @@ The external instrument model used by the calibration-data generator is:
 | Temperature log | 0.05 K assumed | Zero-mean Gaussian noise on logged temperature |
 | Indicator hysteresis and preload | not modelled in baseline | Assumed zero; a limitation, not a measured claim |
 
-Quantization is performed at the instrument resolution after adding noise.
-Accuracy is interpreted as one standard deviation, which is conservative
-compared with treating plus/minus as a hard bound. Repeated measurements average
-down the independent noise, but not the fixed block-angle error within one
-dataset. The instrument readings are generated from true carriage positions,
-not from the sensor offset, because a caliper or indicator touches the carriage
-or a block, not the scanning sensor. The sensor is used only for the edge-delay
-experiment, exactly as p09 specifies.
+Quantization is performed at the instrument resolution after adding noise. For
+the Gaussian baseline, accuracy is interpreted as one standard deviation, which
+is conservative compared with treating plus/minus as a hard bound.
+
+Two instrument-error configurations use this model. In the Gaussian baseline,
+the caliper and indicator additive errors are the zero-mean Gaussian errors in
+the table. In the bounded-uniform configuration, only those two additive errors
+are replaced by independent per-reading draws from `Uniform(-0.03, +0.03) mm`
+for the caliper and `Uniform(-0.005, +0.005) mm` for the indicator, added before
+the same quantization; the reference-block angle and temperature-log errors
+remain Gaussian. In this configuration the stated plus/minus accuracy is a hard
+bound. Both configurations use the same true defaults, calibration procedures,
+sample counts, and seed policy with separately labeled error streams, and every
+report MUST name the configuration used. C1 and C2 are run and reported for both
+configurations. The C1 acceptance limits and every C2 pass condition apply
+separately to each configuration; the C1 expected-accuracy column and the
+expected-scatter paragraphs of Section 5.3 describe the Gaussian baseline only.
+All other criteria use the Gaussian baseline unless the criterion explicitly
+says otherwise.
+
+Repeated measurements average down the independent noise, but not the fixed
+block-angle error within one dataset. The instrument readings are generated from
+true carriage positions, not from the sensor offset, because a caliper or
+indicator touches the carriage or a block, not the scanning sensor. The sensor
+is used only for the edge-delay experiment, exactly as p09 specifies.
 
 ## 4. Part C: host client
 
@@ -957,12 +979,12 @@ The baseline order is:
 6. estimate `alpha` from indicator drift at a fixed far-end position while the
    temperature changes, at the calibrated reference temperature.
 
-This order is a proposal: p09 describes the measurements but does not state
-their order or how to remove one term while measuring another. The periodic
-table and scale are mildly coupled because a linear trend is removed from table
-data while the caliper supplies the absolute scale; one alternating refinement
-is allowed, with the final values reported only after convergence of the
-subtracted terms.
+This is the accepted calibration order: p09 describes the measurements but does
+not state their order or how to remove one term while measuring another. The
+periodic table and scale are mildly coupled because a linear trend is removed
+from table data while the caliper supplies the absolute scale; one alternating
+refinement is allowed, with the final values reported only after convergence of
+the subtracted terms.
 
 ### 5.3 Estimators
 
@@ -1289,10 +1311,11 @@ estimated true coordinates beside them. When it is applied:
   the variance, not half the standard deviation. The resampled map is never the
   sole output.
 
-The grid origin and spacing are a proposal because p09 says only "regular grid
-in true coordinates"; anchoring at the home datum and using the nominal sample
-and line spacings makes the resampled grid reproducible. A different spacing or
-anchor requires an explicit scan option and a decision.
+The grid origin and spacing follow decision 10 because p09 says only "regular
+grid in true coordinates"; anchoring at the home datum and using the nominal
+sample and line spacings makes the resampled grid reproducible. A different
+spacing or anchor requires an explicit scan option; it does not change the
+baseline.
 
 ### 5.6 P09 error-budget predictions
 
@@ -1351,13 +1374,25 @@ baseline and is added only as the zero-offset violation scenario.
 Every criterion below has a number and a test method. All are simulation-only
 measurements of self-consistency.
 
+The tolerances and bounds in Section 6 are frozen. A run that misses any
+tolerance or bound MUST be investigated and reported; it MUST NOT be silently
+rerun, dropped, or reclassified as a pass. A tolerance or threshold may be
+changed only with a written reason in the Section 12 change log, which MUST
+record the old and new value and the affected criterion. Until such an entry
+exists, the values in this section remain normative.
+
 ### C1. Parameter recovery over at least 100 seeds
 
 For each calibration estimator, generate 100 independent calibration datasets
 with fixed true defaults and independent measurement-noise/residual streams.
 Report, for each axis/parameter, the mean signed error, mean absolute error,
-sample standard deviation, and per-seed errors. A pass requires all rows of the
-following table.
+sample standard deviation, and per-seed errors. Run C1 separately for the
+Gaussian baseline and bounded-uniform configurations of Section 3.6, using 100
+datasets for each and reporting separate result tables. For both configurations,
+the "Bias/mean tolerance" and "Sample SD tolerance" columns are pass conditions.
+The "Expected single-dataset accuracy" column describes the Gaussian baseline
+only and is not a pass condition for the bounded-uniform configuration. A pass
+requires all applicable rows of the following table.
 
 | Parameter | Bias/mean tolerance | Sample SD tolerance | Expected single-dataset accuracy |
 | --- | ---: | ---: | ---: |
@@ -1378,7 +1413,14 @@ stream is labeled separately.
 Run the baseline 23 x 25 point map at `T=T0` for 100 seeds with the true values
 of Section 3.1. For every reading compute the coordinate error to true sensor
 position. Before correction use commanded grid plus `d`; after correction use
-Section 5.4. Score before and after on the same readings.
+Section 5.4. Score before and after on the same readings. Run C2 separately for
+the Gaussian baseline and bounded-uniform configurations of Section 3.6, using
+calibration estimates produced under the matching configuration and reporting
+separate result tables. Every numerical pass condition in the C2 table applies
+separately to both configurations. The extended-RSS planning prediction is the
+same for both because it uses the frozen calibration-tolerance half-widths; the
+35 percent comparison is evaluated against that prediction for each
+configuration.
 
 | Metric | Pass condition |
 | --- | ---: |
@@ -1523,6 +1565,15 @@ mode and verify that X signs alternate at the correct lines and that Y still
 approaches positively. A HOME failure (`HOMELIMIT` reached with the switch never
 asserted) must remain a blocking failure and must not produce a map.
 
+Homing MUST also be tested for co-simulation chunk-size dependence. With the
+same seed, initial machine position, switch geometry, homing parameters, and
+limit polarity, run homing twice with the supervisor's `ADVANCE` chunk cap set
+to 100 us and to 10 us (Section 3.3). The homing success/failure outcome, the
+approach and back-off STEP counts, the final core status (`IDLE` or `FAULT`,
+`pos`, and faults), the cumulative `step_count`, and the final true
+machine-carriage coordinate at the end of back-off MUST be identical. A test
+that only checks that both runs eventually succeed is insufficient.
+
 ### C12. Deliberate mutation plan
 
 The project MUST include an automated mutation runner. Each mutant is a small
@@ -1561,9 +1612,9 @@ killed is a specification/test gap.
 The test report MUST state in its summary, for every pass: "Simulation only;
 self-consistency, not hardware validation." It MUST list the unmodelled terms
 (sensor hysteresis, bearing play, straightness, lost steps, homing repeatability
-outside C5, real timing jitter, USB, watchdog, driver enable, and electrical
-effects). A pass of C1-C12 MUST NOT be represented as a measured gantry
-accuracy, a measured parameter, or a timing guarantee.
+outside C5, corrected-command quantization, real timing jitter, USB, watchdog,
+driver enable, and electrical effects). A pass of C1-C12 MUST NOT be represented
+as a measured gantry accuracy, a measured parameter, or a timing guarantee.
 
 ## 7. Project workflow (normative sequence, not code)
 
@@ -1578,8 +1629,9 @@ coordinates into correction, rescoring, or a parameter heuristic.
 
 ## 8. Ambiguities found in the source documents
 
-The following are unresolved or silent points in p01 and p09. The rules in this
-specification are proposed resolutions, not changes to the source.
+The following are unresolved or silent points in p01 and p09. Section 9 records
+the accepted resolution of each point; those resolutions are normative here and
+do not change the source.
 
 1. **Two axes versus one p01 protocol.** p01 defines one core and no axis
    prefix. This specification uses one host process per axis; p09 never defines
@@ -1673,55 +1725,68 @@ specification are proposed resolutions, not changes to the source.
     not defined. The baseline leaves it out and keeps only the sign/rounding
     diagnostic at the grid.
 
-## 9. Decisions needed
+## 9. Accepted decisions
 
-The following choices need confirmation before implementation. Where a
-recommended choice exists, it is the rule used above.
+The decisions below resolve the ambiguities in Section 8 and are normative for
+this specification. Items 1-5, 7, and 9-11, 13, and 14 accept the rules stated in
+the referenced sections. Items 6, 8, and 12 include the clarifications recorded
+below.
 
-1. **Process topology:** confirm two single-axis host processes (recommended)
-   versus a new two-axis protocol or one process containing two cores.
-2. **Boot and bench validity:** confirm the host calls `stepper_core_abort()` at
-   startup and `FORCEVALID` is the only bench bypass (recommended), versus
-   starting valid and relying only on the client boolean.
-3. **Limit extension:** confirm adding host-only `LIMIT`/`GET LIMIT` and
-   preserving logical channel state across `LIMITPOL` changes (required for
-   homing simulation).
-4. **Backlash trajectory:** confirm the continuous play operator for edge-time
-   truth and the p09 algebraic term only as its settled steady state. Confirm
-   the home origin is the post-home model datum, with homing repeatability
-   excluded from the baseline.
-5. **Skew and timing:** confirm exact sine/cosine truth, first-order estimators,
-   X-only `v delta_t`, and edge-derived signed speed at the trigger (rather than
-   a delayed trajectory integration).
-6. **Assumed dataset:** confirm the defaults `k_x0=+400 ppm`, `k_y0=-250 ppm`,
-   `alpha=14e-6/K`, `epsilon=+1 mrad`, `b_x=80 um`, `b_y=60 um`,
-   `delta_t=+1.5 ms`, tables 12/8 and 10/7 um, `sigma_r=1 um`, and the target
-   and sensor defaults. None is measured.
-7. **Calibration sequence and corrections:** confirm estimating backlash and
-   periodic tables before scale, subtracting the estimated periodic/backlash
-   terms in the scale, squareness, and delay fits, and using one shared `alpha`.
-8. **Instrument uncertainty:** confirm interpreting stated accuracy as one
-   Gaussian standard deviation, including quantization and the 20 urad block
-   error, and omitting indicator hysteresis/preload in the baseline. Confirm
-   whether indicator hysteresis and a reference-block certificate must instead
-   be modelled.
-9. **Error-budget RSS:** confirm the extended RSS diagnostic is acceptable, or
-   specify a different distribution assumption for a P09-style RSS comparison.
-   A literal p09 RSS for coordinate error at lattice points is not useful.
-10. **Resampling:** confirm grid spacing `m_x s`, `m_y s`, home-datum anchoring,
-    mean line Y, and `f=0.1` with the `4 sigma_spot` definition. Confirm forced
-    resampling is a test option.
-11. **Host exact conventions:** confirm the `RUNIDLE` default 120 s, timeout
+1. **Process topology — accepted.** Two single-axis host processes are used, one
+   per axis (Section 1.1). No two-axis protocol and no one-process, two-core host
+   are defined.
+2. **Boot and bench validity — accepted.** The host calls `stepper_core_abort()`
+   at startup, and `FORCEVALID` is the only bench bypass (Sections 2.2, 2.4, and
+   4.2).
+3. **Limit extension — accepted.** Host-only `LIMIT`/`GET LIMIT` commands are
+   added, and the logical channel state is preserved across `LIMITPOL` changes
+   (Section 2.3.4).
+4. **Backlash trajectory — accepted.** The continuous play operator is used for
+   edge-time truth, and the p09 algebraic term is only its settled steady state.
+   The home origin is the post-home model datum, and homing repeatability is
+   excluded from the baseline (Section 3.3).
+5. **Skew and timing — accepted.** The truth model uses exact sine and cosine,
+   estimators use the first-order form where stated, the timing term is X-only
+   `v delta_t`, and `v_x` is the signed speed derived from the edge stream at the
+   trigger (Sections 3.2, 3.5, and 5.3.5).
+6. **Assumed dataset — accepted with clarification.** The defaults of Section
+   3.1 are kept unchanged. They are chosen large enough to be measurable in the
+   simulation and are not predictions of real hardware; none is measured.
+7. **Calibration sequence and corrections — accepted.** The baseline sequence is
+   the one in Section 5.2. The scale, squareness, and delay fits subtract the
+   estimated periodic and backlash terms, and one shared `alpha` is used for both
+   axes.
+8. **Instrument uncertainty — accepted with a second configuration.** The
+   Gaussian baseline of Section 3.6 remains unchanged, including quantization
+   and the 20 urad reference-block error. A second bounded-uniform configuration
+   replaces the caliper and indicator additive errors with independent uniform
+   draws bounded by `+/-0.03 mm` and `+/-5 um` before the same quantization; the
+   reference-block angle and temperature-log errors remain Gaussian. C1 and C2
+   are run and reported separately for both configurations. The C1 acceptance
+   limits and every C2 pass condition apply separately to each configuration;
+   the C1 expected-accuracy column and the Section 5.3 expected scatter values
+   describe the Gaussian baseline only.
+9. **Error-budget RSS — accepted.** The extended RSS diagnostic of Section 5.6 is
+   accepted and explicitly labelled as an extension to p09. A literal p09 RSS is
+   not used as a coordinate-map acceptance total at lattice points.
+10. **Resampling — accepted.** The baseline uses grid spacing `m_x s` and `m_y s`,
+    home-datum anchoring, mean line Y, and `f=0.1` with the `4 sigma_spot`
+    definition (Section 5.5). Forced resampling remains a test option.
+11. **Host exact conventions — accepted.** The `RUNIDLE` default 120 s, timeout
     `ERR RUNIDLE TIMEOUT ...`, overlong-input `ERR SYNTAX`, `EDGES` 500,000-edge
-    flush limit, and host-only command error strings in Section 2.
-12. **Acceptance schedule:** confirm 100 seeds for C1/C2/C3 and the proposed
-    tolerances above. These tolerances are planning assumptions, not measured
-    performance.
-13. **Truth access enforcement:** confirm the import/API firewall and separate
-    truth files are mandatory project structure, not only test discipline.
-14. **Sensor realism:** confirm finite-spot Gaussian convolution and iid noise
-    are sufficient for this rehearsal, or specify a sensor-dependent spot,
-    correlated noise, and a different target.
+    flush limit, and host-only command error strings of Section 2 are accepted.
+12. **Acceptance schedule and frozen tolerances — accepted.** C1, C2, and C3 use
+    100 seeds, and the tolerance values in Section 6 are kept as written. The
+    tolerances are frozen: a run that misses one MUST be investigated and
+    reported, and a threshold may be changed only with a written reason in the
+    Section 12 change log (Section 6).
+13. **Truth access enforcement — accepted.** The import/API firewall and separate
+    truth files are mandatory project structure, not only test discipline
+    (Sections 1.4, 5.1, and 6 C9).
+14. **Sensor realism — accepted.** The finite-spot Gaussian convolution and iid
+    sensor noise, with the target of Section 3.4, are sufficient for this
+    rehearsal. No sensor-dependent spot, correlated noise, or different target is
+    added to the baseline.
 
 ## 10. Proposed file layout
 
@@ -1778,3 +1843,28 @@ The `data/` tree, if written, MUST use separate paths such as
 `data/*/observations/` and `data/*/truth/`; estimator tools receive only the
 former. The file layout is a proposal; no code files are created by this
 specification.
+
+## 11. Required future firmware work
+
+The p01 protocol and core have no sample-trigger mechanism: there is no command,
+pin, or protocol event that requests a sample at a commanded position, and no
+hardware trigger latency or resolution is defined. The sample points in this
+simulation are therefore derived from the recorded STEP/DIR edges as specified
+in Section 3.5, not from a firmware sample trigger. Before a real instrument can
+perform the position-triggered scan, future p01 firmware work MUST define and
+expose a deterministic sample-trigger mechanism synchronized to the motion
+trajectory, including trigger timing, direction handling, latency, resolution,
+and reporting of missed or duplicate triggers, and extend the protocol so a
+host can use it. Until that work exists, this project validates only the
+simulated edge-derived sampling pipeline and makes no claim that p01 hardware
+can acquire these samples.
+
+## 12. Change log
+
+The change log is the only place where a frozen tolerance may be changed. Any
+entry that changes a tolerance MUST state the reason, the old and new values,
+and the affected criterion.
+
+| Date | Change | Reason |
+| --- | --- | --- |
+| 2026-12-29 | Recorded the accepted Section 9 decisions; added the bounded-uniform instrument configuration (Section 3.6); required C1/C2 reporting for both configurations; froze Section 6 tolerances; added the homing chunk-size invariance test (C11); added corrected-command quantization to C13; added Required future firmware work (Section 11). No tolerance value changed. | Project owner decisions on Section 9 and requested additions. |
