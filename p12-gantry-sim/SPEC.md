@@ -167,6 +167,12 @@ lines and then its terminal `OK EDGES` line, and that warning and note lines
 precede the terminal line where specified. Replies use LF only and are flushed
 after the terminal line.
 
+Line classes: a line starting with `WARN` or `NOTE` is advisory and clients may
+ignore it. A line starting with `FATAL` is a scan-fatal error report. Clients
+MUST treat any line starting with `FATAL` as fatal to the scan: abort the scan
+and never use data from it. A line starting with `FATAL` is not a terminal
+reply; the terminal reply line is unchanged.
+
 The host first tests for a host-recognised command by leading token. It handles
 the local and host-only commands below. Otherwise it passes the original line,
 without its terminator, to the p01 core. Local-command recognition is exact on
@@ -270,6 +276,11 @@ physical pin levels and current core `DIRINV`, and the last two fields are the
 core's current position and cumulative step count. An empty dump prints only
 the `OK EDGES 0 ...` line.
 
+If one or more edge records were lost since the previous dump, the host prints
+one `EDGE LOST <n>` line first, before any `EDGE` line, where `<n>` is the
+number of edge records lost since the last dump. The dump then continues
+normally and clears the lost state.
+
 The direction field makes integration independent of later `DIRINV` changes:
 the simulator adds `+1` or `-1` to its commanded count for each STEP line with
 `level=1` and the corresponding direction, and changes nothing on a falling
@@ -287,6 +298,19 @@ The mock HAL cannot report an allocation failure to the host. Callers MUST flush
 with `EDGES` before 500,000 recorded edges accumulate since the previous dump;
 the baseline scan and calibration sequences flush after every move or homing
 phase. This limit is a host-protocol requirement, not a core requirement.
+
+When the host detects that edge recording overflowed, it does not replace the
+command's normal reply. The command has already been executed, so the host
+still prints the normal terminal reply, and immediately after it prints
+
+```
+FATAL EDGES_OVERFLOW <n>
+```
+
+where `<n>` is the number of edge records lost since the last dump. The host
+keeps the overflow flag set, so each later command reply is also followed by
+this `FATAL` line, until an `EDGES` dump clears the flag. The `EDGES` dump
+itself does not print a `FATAL` line after its terminal reply.
 
 #### 2.3.4 `LIMIT <0|1>` and `GET LIMIT`
 
@@ -406,7 +430,11 @@ A host test suite MUST verify at least:
 3. Startup gives `STATUS ... pos=INVALID`; `MOVE 0` gives `ERR POSITION` until a
    successful `HOME` or `FORCEVALID`.
 4. `ADVANCE`, `RUNIDLE`, and `EDGES` meet the exact formats and edge cases in
-   Section 2.3, including a `RUNIDLE` timeout that does not cancel motion.
+   Section 2.3, including a `RUNIDLE` timeout that does not cancel motion. The
+   overflow test build changes the compile-time constant `MOCK_EDGE_LIMIT` in
+   the test copy of the mock HAL to a small value (`4`) and exercises the same
+   recording, overflow-flag, and `FATAL` code path as the full-size 500,000-edge
+   limit.
 5. Replaying 100 accepted moves from `EDGES` STEP-rise annotations gives the
    same final position and step count as `STATUS`, with monotone times and
    consecutive sequence numbers, including reversed moves and a `DIRINV`
@@ -798,7 +826,8 @@ The reader classifies complete lines:
 - Lines beginning `EDGE ` are simulation edge events. They are delivered to an
   attached edge observer, if one exists, and otherwise retained for diagnostics;
   they are not replies and do not satisfy a pending command. `OK EDGES ...` is
-  the terminal reply to the `EDGES` command.
+  the terminal reply to the `EDGES` command. The client MUST also treat an
+  `EDGE LOST <n>` line with `n > 0` as scan-fatal.
 - Empty lines, lines beginning with any other text, lines containing NUL or
   another non-printable control character, and overlong lines (more than 4096
   bytes) are malformed. A malformed line raises a protocol error for the
