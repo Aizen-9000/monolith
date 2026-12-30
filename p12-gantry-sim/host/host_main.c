@@ -62,6 +62,16 @@ static bool host_edge_overflow_pending(void)
     return g_edges_overflow;
 }
 
+/* Print the scan-fatal line after the command's normal reply.  The flag
+   stays set until an EDGES dump clears it. */
+static void host_emit_fatal_if_overflow(void)
+{
+    if (host_edge_overflow_pending()) {
+        (void)printf("FATAL EDGES_OVERFLOW %llu\n",
+                     (unsigned long long)mock_hal_lost_count());
+    }
+}
+
 typedef struct {
     uint64_t first_seq;
     uint8_t dirinv;
@@ -296,10 +306,6 @@ static void host_cmd_advance(int token_count, char *tokens[])
     }
     target = mock_hal_now_us64() + (uint64_t)us;
     mock_hal_advance_to(target);
-    if (host_edge_overflow_pending()) {
-        host_emit("ERR EDGES OVERFLOW");
-        return;
-    }
     (void)snprintf(reply, sizeof(reply), "OK ADVANCE now_us=%llu",
                    (unsigned long long)mock_hal_now_us64());
     host_emit(reply);
@@ -340,10 +346,6 @@ static void host_cmd_runidle(int token_count, char *tokens[])
         uint64_t elapsed = now - start_us;
 
         if ((state == 0U) || (state == 5U)) {
-            if (host_edge_overflow_pending()) {
-                host_emit("ERR EDGES OVERFLOW");
-                return;
-            }
             state_text = host_state_name(state);
             (void)snprintf(reply, sizeof(reply),
                            "OK RUNIDLE elapsed_us=%llu now_us=%llu state=%s",
@@ -353,10 +355,6 @@ static void host_cmd_runidle(int token_count, char *tokens[])
             return;
         }
         if (!mock_hal_has_pending()) {
-            if (host_edge_overflow_pending()) {
-                host_emit("ERR EDGES OVERFLOW");
-                return;
-            }
             state_text = host_state_name(state);
             (void)snprintf(reply, sizeof(reply),
                            "ERR RUNIDLE STALLED elapsed_us=%llu now_us=%llu "
@@ -378,10 +376,6 @@ static void host_cmd_runidle(int token_count, char *tokens[])
         mock_hal_advance_to(deadline);
         now = mock_hal_now_us64();
         elapsed = now - start_us;
-        if (host_edge_overflow_pending()) {
-            host_emit("ERR EDGES OVERFLOW");
-            return;
-        }
         state_text = host_state_name(g_core.state);
         (void)snprintf(reply, sizeof(reply),
                        "ERR RUNIDLE TIMEOUT elapsed_us=%llu now_us=%llu "
@@ -510,10 +504,6 @@ static void host_dispatch_core(const char *line, char *tokens[])
         host_write_limit_raw();
     }
     (void)old_limit_pol;
-    if (host_edge_overflow_pending()) {
-        host_emit("ERR EDGES OVERFLOW");
-        return;
-    }
     host_emit(reply);
 }
 
@@ -695,6 +685,7 @@ int main(void)
             break;
         }
         host_process_line(line);
+        host_emit_fatal_if_overflow();
         (void)fflush(stdout);
     }
     return 0;

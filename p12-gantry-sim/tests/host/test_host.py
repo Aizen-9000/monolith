@@ -3,11 +3,13 @@
 
 import hashlib
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -838,7 +840,7 @@ def _make_patched_mock_hal(td_path):
 
 
 def test_edges_overflow():
-    """Overflow is reported and cleared only by an EDGES dump."""
+    """Overflow keeps the reply, adds FATAL, and is cleared only by EDGES."""
     cc = os.environ.get("CC", "gcc")
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -864,30 +866,87 @@ def test_edges_overflow():
         proc = subprocess.Popen(
             [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
         )
-        def cmd(text):
+        lines_q = queue.Queue()
+
+        def reader():
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    lines_q.put(None)
+                    return
+                lines_q.put(line.decode("ascii").rstrip("\n"))
+
+        threading.Thread(target=reader, daemon=True).start()
+
+        def next_line():
+            try:
+                line = lines_q.get(timeout=3.0)
+            except queue.Empty:
+                raise AssertionError("timed out waiting for host output")
+            if line is None:
+                raise AssertionError("unexpected EOF from host")
+            return line
+
+        def cmd(text, fatal=False):
             proc.stdin.write((text + "\n").encode("ascii"))
             proc.stdin.flush()
             out = []
             while True:
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                line = line.decode("ascii").rstrip("\n")
+                line = next_line()
                 out.append(line)
                 if line.startswith("OK") or line.startswith("ERR") or line.startswith("STATUS"):
                     break
+            if fatal:
+                out.append(next_line())
             return out
+
+        def fatal_count(line):
+            m = re.fullmatch(r"FATAL EDGES_OVERFLOW (\d+)", line)
+            if not m:
+                raise AssertionError(f"bad FATAL line: {line!r}")
+            n = int(m.group(1))
+            if n < 1:
+                raise AssertionError(f"FATAL count must be >= 1: {line!r}")
+            return n
+
         try:
             eq(cmd("FORCEVALID")[-1], "OK FORCEVALID 0")
             eq(cmd("MOVE 10"), ["OK MOVE 10"])
-            rid = cmd("RUNIDLE 100000000")
-            eq(rid, ["ERR EDGES OVERFLOW"], "RUNIDLE overflow reply")
-            # EDGES dump begins with the missing-count line
+            rid = cmd("RUNIDLE 100000000", fatal=True)
+            eq(len(rid), 2, f"RUNIDLE lines: {rid!r}")
+            eq(rid[0].startswith("OK RUNIDLE ") and rid[0].endswith(" state=IDLE"),
+               True, f"RUNIDLE reply: {rid!r}")
+            last_lost = fatal_count(rid[1])
+
+            # Flag stays set: a MOVE keeps its normal reply, gets the FATAL
+            # line, and is still accepted by the core.
+            mv = cmd("MOVE 5", fatal=True)
+            eq(len(mv), 2, f"MOVE lines: {mv!r}")
+            eq(mv[0], "OK MOVE 5")
+            last_lost = fatal_count(mv[1])
+            rid2 = cmd("RUNIDLE 100000000", fatal=True)
+            eq(len(rid2), 2, f"RUNIDLE 2 lines: {rid2!r}")
+            eq(rid2[0].startswith("OK RUNIDLE ") and rid2[0].endswith(" state=IDLE"),
+               True, f"RUNIDLE 2 reply: {rid2!r}")
+            last_lost = fatal_count(rid2[1])
+            st = cmd("STATUS", fatal=True)
+            eq(len(st), 2, f"STATUS lines: {st!r}")
+            f = status_fields(st[0])
+            eq(f["state"], "IDLE", "state after accepted MOVE")
+            eq(f["pos"], "15", "position after accepted MOVE")
+            last_lost = fatal_count(st[1])
+
+            # EDGES dump begins with the missing-count line, clears the flag,
+            # and has no FATAL line after its OK reply.
             lines = cmd("EDGES")
-            eq(lines[0].startswith("EDGE LOST "), True, f"missing line: {lines!r}")
+            eq(lines[0], f"EDGE LOST {last_lost}", f"first line: {lines!r}")
             eq(lines[-1].startswith("OK EDGES "), True, f"terminal: {lines!r}")
-            # after dump, normal command works again
-            eq(cmd("STATUS")[0].startswith("STATUS "), True)
+            eq(any(l.startswith("FATAL") for l in lines), False,
+               f"FATAL after EDGES: {lines!r}")
+            # after dump, normal command works again with no FATAL line
+            st2 = cmd("STATUS")
+            eq(len(st2), 1, f"STATUS after EDGES: {st2!r}")
+            eq(st2[0].startswith("STATUS "), True)
         finally:
             try:
                 proc.stdin.close()
