@@ -666,22 +666,42 @@ assumed values:
 The p09 lead-in and lead-out in counts are
 
 ```
-n_acc = v^2 / (2 a) = 320 steps for the baseline
-n_in  = ceil((v^2/(2a) + b_x) / s) = 352 steps
-n_out = ceil((v^2/(2a)) / s) = 320 steps
-n_edge = max(n_in, n_out) = 352 steps = 0.88 mm
+n_acc = v_st^2 / (2 a_st)
+n_in  = ceil(n_acc + b/s)
+n_out = ceil(n_acc)
+n_edge = max(n_in, n_out)
 ```
+
+Here `v_st` is the commanded cruise speed in steps/s, `a_st` is the commanded
+acceleration in steps/s^2, `s` is the nominal step length in mm per step, and
+`b` is the total lost motion in mm (`b_x` for X, `b_y` for Y). Compute these
+values with exact rational arithmetic and round upward only at the `ceil`.
+For the X baseline, `v_st = 1600` steps/s, `a_st = 4000` steps/s^2,
+`b_x = 0.080` mm, and `s = 0.0025` mm:
+
+```
+n_acc = 1600^2 / (2 * 4000) = 320 steps
+b_x/s = 0.080 / 0.0025 = 32 steps
+n_in  = ceil(320 + 32) = 352 steps
+n_out = ceil(320) = 320 steps
+n_edge = max(352, 320) = 352 steps = 0.88 mm
+```
+
+The same baseline in millimetres gives the same counts: `v = 4.0` mm/s and
+`a = 10` mm/s^2 give `v^2/(2a) = 0.8` mm, so `n_acc = 0.8 / 0.0025 = 320`,
+`n_in = ceil((0.8 + 0.08) / 0.0025) = 352`, and
+`n_out = ceil(0.8 / 0.0025) = 320`. Use one unit system only; do not convert
+`n_acc` to millimetres and divide by `s` again.
 
 with the equivalent Y calculation when Y reversal is being tested. A line move
 starts `n_edge` before the first grid count and ends `n_edge` after the last,
 contains the entire acceleration before the first trigger and deceleration after
-the last trigger, and therefore reaches constant speed before sampling. With
-`v` in microsteps/s and `a` in microsteps/s^2, `v^2/(2a)` is already in
-microsteps; `b_x/s` is the backlash in counts. The scan move is a single p01
-`MOVE`; it starts and ends at rest. This is a trapezoidal move whose cruise
-contains all samples. Reaching `v` before the first sample is checked, not
-assumed: if a trigger falls before the end of acceleration or within `b_x` of a
-reversal, the scan is invalid and the test fails rather than storing a sample.
+the last trigger, and therefore reaches constant speed before sampling. The
+scan move is a single p01 `MOVE`; it starts and ends at rest. This is a
+trapezoidal move whose cruise contains all samples. Reaching constant speed
+before the first sample is checked, not assumed, by the constant-speed rule
+below; a trigger that fails that rule is rejected and the test fails rather
+than storing a sample.
 
 For the baseline unidirectional scan:
 
@@ -718,10 +738,27 @@ clock:
   not during returns, Y moves, homing, or another line.
 - The commanded speed at a trigger is obtained from the actual edge stream by a
   central difference over the adjacent STEP rising edges:
-  `v_x = s * (n_{k+1} - n_{k-1}) / (t_{k+1} - t_{k-1})`, converted to mm/s.
-  The trigger edge and its neighbours must all be in the constant-speed part;
-  otherwise the trigger is rejected. The speed is signed. This measured
-  commanded speed, not the nominal `SPEED` division, is used in `v_x delta_t`.
+  `v_x = s * (n_{k+1} - n_{k-1}) / (t_{k+1} - t_{k-1})`, with `s` in mm and
+  `t` in s, giving mm/s. The speed is signed. This measured commanded speed,
+  not the nominal `SPEED` division, is used in `v_x delta_t`.
+- A trigger and its neighbours are in the constant-speed part only when two
+  rules both accept them. Plan rule: let `D` be the total step count of the
+  line move and `n_acc = floor(v_st^2 / (2 a_st))` from the commanded
+  parameters. The trigger index `n_k` and its neighbours `n_{k-1}`, `n_{k+1}`
+  must all lie in `[n_acc + 1, D - n_acc]`, using only commanded parameters
+  and edge indices. Edge rule: the two adjacent edge intervals
+  `t_k - t_{k-1}` and `t_{k+1} - t_k` must differ by at most 2 us. The 2 us
+  limit is the rounding of two 1 us timer ticks; p01's measured worst interval
+  error is below 1 us. If either rule rejects the trigger, the trigger is
+  rejected. If the two rules disagree, the scan fails with an inconsistency
+  report.
+- Lead-in rule: before any sample is stored, the first trigger's step count
+  from the start of its line move must be at least `n_acc + b/s`, where `b` is
+  the total lost motion for that axis (`b_x` for X, `b_y` for Y). Compute
+  `n_acc + b/s` with exact rational arithmetic from the commanded `v_st`,
+  `a_st`, `s`, and `b`. If the first trigger fails this rule, reject the whole
+  scan with a clear error that states the rule, the first trigger's step
+  count, and the required count. Store no sample.
 - The commanded coordinates are `(n_x s, n_y s)` at the trigger, with `n_y`
   fixed for the line. The last commanded signs are known from the scan plan
   (baseline `sigma_x=+1`, serpentine alternating; `sigma_y=+1`).
@@ -761,6 +798,16 @@ A scan is accepted only when every designated grid point has exactly one
 trigger, all requirements on speed/lead-in hold, both axes report idle with no
 blocking fault, and the edge stream has no gaps. Failed lines are recorded with
 their error and are not silently replaced by interpolated data.
+
+Direct tests cover these rules. The constant-speed test must accept a trigger
+that both rules accept, reject a trigger that the plan rule rejects, reject a
+trigger that the edge rule rejects, and fail the scan with an inconsistency
+report when the two rules disagree: the plan rule accepts but the edge rule
+rejects, or the plan rule rejects but the edge rule accepts. The lead-in test
+must reject the scan with a clear error and store no sample when the first
+trigger's step count from the start of the line move is `n_acc + b/s - 1`
+(351 steps for the X baseline), and must accept the scan when that count is
+`n_acc + b/s` (352 steps for the X baseline).
 
 ### 3.6 Sensor and instrument defaults for calibration data
 
@@ -1622,6 +1669,9 @@ killed is a specification/test gap.
 | Scale uses `x_cmd` without `(1+k)` or flips k sign | Truth or correction | C1 scale sign; C2 before/after; direct formula test |
 | Timing term added to Y, or omitted from X | Truth/correction | Y invariance test with nonzero X speed; C1 edge fit; C2 timing |
 | Backlash applied instantaneously at reversal, no play continuity | Simulator | Continuous-play reversal test: no jump of b at DIR change; steady-state equality at samples |
+| Plan constant-speed rule off by one: range start `n_acc` instead of `n_acc + 1` | Scan check | Constant-speed test: a trigger at `n_acc` steps from the start of the line move is rejected |
+| Edge constant-speed rule widened to 3 us, or removed | Scan check | Constant-speed test: adjacent edge intervals that differ by 2 us are accepted; a difference of 3 us is rejected |
+| Lead-in `b/s` dropped from `n_in`: `n_in = ceil(n_acc)` | Scan planner or scan check | Lead-in test: first trigger at `n_acc + b/s - 1` = 351 steps is rejected with a clear error and no sample is stored; 352 steps is accepted |
 | Sensor finite spot removed (point sampling) | Sensor model | Spot-width edge test: target step output must be smoothed; edge-localisation residual; C4/C1 noise model |
 | Calibration window offsets not joined, or mean not removed | Table estimator | C1 table mean/step diagnostics; C11? table index and boundary test |
 | Resampling extrapolates or drops raw readings | Resampler | C10; finite coverage and raw-retention assertions |
