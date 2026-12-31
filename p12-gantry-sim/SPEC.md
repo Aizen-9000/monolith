@@ -746,7 +746,9 @@ clock:
   line move and `n_acc = floor(v_st^2 / (2 a_st))` from the commanded
   parameters. The trigger index `n_k` and its neighbours `n_{k-1}`, `n_{k+1}`
   must all lie in `[n_acc + 1, D - n_acc]`, using only commanded parameters
-  and edge indices. Edge rule: the two adjacent edge intervals
+  and edge indices; because both neighbours must also lie in that interval,
+  the effective accepted range for the trigger is
+  `n_acc + 2 <= n_k <= D - n_acc - 1`. Edge rule: the two adjacent edge intervals
   `t_k - t_{k-1}` and `t_{k+1} - t_k` must differ by at most 2 us. The 2 us
   limit is the rounding of two 1 us timer ticks; p01's measured worst interval
   error is below 1 us. If either rule rejects the trigger, the trigger is
@@ -807,7 +809,12 @@ rejects, or the plan rule rejects but the edge rule accepts. The lead-in test
 must reject the scan with a clear error and store no sample when the first
 trigger's step count from the start of the line move is `n_acc + b/s - 1`
 (351 steps for the X baseline), and must accept the scan when that count is
-`n_acc + b/s` (352 steps for the X baseline).
+`n_acc + b/s` (352 steps for the X baseline). For the baseline, the lead-in
+rule fires before the plan rule on the first trigger (352 > 321): the first
+trigger must be at least `n_acc + b/s` = 352 steps from the start of the line
+move, while the plan rule's lower bound is 321. The plan-rule boundary at
+`n_acc` = 320 and `n_acc + 1` = 321 is therefore tested directly through
+`constant_speed_check`, not through a whole line.
 
 ### 3.6 Sensor and instrument defaults for calibration data
 
