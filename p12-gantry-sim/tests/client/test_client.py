@@ -7,7 +7,9 @@ program (host/gantry_host.exe).
 """
 
 import sys
+import threading
 import time
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +23,7 @@ from client.axis_link import (  # noqa: E402
 )
 from client.gantry import Gantry, NotHomedError  # noqa: E402
 from client.keepalive import KeepAlive  # noqa: E402
+from client.supervisor import HomingScenario  # noqa: E402
 from client.protocol import (  # noqa: E402
     DesynchronisedError,
     EdgeEvent,
@@ -31,6 +34,7 @@ from client.protocol import (  # noqa: E402
     Notice,
     OkReply,
     ReplyParser,
+    ScanFatalError,
     StatusReply,
     TruncatedLineError,
     UnsolicitedReplyError,
@@ -154,6 +158,31 @@ def test_edge_dump_fixtures():
     events = p.feed(b"EDGE 1 20 STEP 0 0\nEDGE 0 30 DIR 1 0\n")
     eq([e.direction for e in events], [0, 0], "non-rising directions")
     eq([e.signal for e in events], ["STEP", "DIR"], "edge signals")
+
+
+def test_notices_inside_edges_dump():
+    p = pending_parser()
+    events = p.feed(
+        b"EDGE 0 10 STEP 1 +1\n"
+        b"NOTE edge dump note\n"
+        b"WARN edge dump warning\n"
+        b"EDGE 1 20 STEP 0 0\n"
+        b"OK EDGES 2 now_us=20 seq_next=2 step=0 dir=0 dirinv=0 "
+        b"pos=INVALID steps=0\n"
+    )
+    eq([type(e) for e in events],
+       [EdgeEvent, Notice, Notice, EdgeEvent, OkReply],
+       "NOTE and WARN inside EDGES dump event order")
+    eq([e.kind for e in events if isinstance(e, Notice)],
+       ["NOTE", "WARN"], "NOTE/WARN kinds inside EDGES dump")
+    eq([e.text for e in events if isinstance(e, Notice)],
+       ["edge dump note", "edge dump warning"],
+       "NOTE/WARN texts inside EDGES dump")
+    eq(len(p.notices), 2, "notices recorded for diagnostics")
+    eq(len(p.edges), 2, "both EDGE lines parsed around notices")
+    eq(len(events), 5, "all EDGES dump events returned")
+    eq(p.pending, False, "OK EDGES clears pending after notices")
+    eq(p.desynchronised, False, "notices inside EDGES dump keep sync")
 
 
 def test_err_fixtures():
@@ -448,6 +477,116 @@ def test_axis_link_timeout_and_no_deadlock():
         link.close()
 
 
+def test_trailing_fatal_fails_same_request():
+    cases = (
+        ("FATAL", "FATAL EDGES_OVERFLOW 17"),
+        ("EDGE LOST", "EDGE LOST 4"),
+    )
+    for label, trailing in cases:
+        code = (
+            "import sys\n"
+            "sys.stdin.readline()\n"
+            f"sys.stdout.write('OK MOVE 5\\n{trailing}\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        link = AxisLink(cmd=[sys.executable, "-u", "-c", code], timeout=2.0)
+        try:
+            expect_error(lambda link=link: link.request("MOVE 5"),
+                         ScanFatalError, f"{label}: same request must fail")
+            eq(isinstance(link.fatal_error, ScanFatalError), True,
+               f"{label}: fatal_error is readable")
+            expect_error(link.check_scan_fatal, ScanFatalError,
+                         f"{label}: scan-loop check raises")
+        finally:
+            link.close()
+
+
+def test_idle_terminal_not_accepted_as_next_reply():
+    # The host prints a terminal line before it reads any command.  An edge
+    # observer blocks the reader so "OK EARLY" is already in the pipe when
+    # the next request begins.
+    code = (
+        "import sys, time\n"
+        "sys.stdout.write('EDGE 0 10 STEP 1 +1\\n'); sys.stdout.flush()\n"
+        "time.sleep(0.15)\n"
+        "sys.stdout.write('OK EARLY\\n'); sys.stdout.flush()\n"
+        "time.sleep(0.3)\n"
+        "line = sys.stdin.readline()\n"
+        "sys.stdout.write('OK LATE\\n'); sys.stdout.flush()\n"
+    )
+    link = AxisLink(cmd=[sys.executable, "-u", "-c", code], timeout=2.0)
+    release = threading.Event()
+
+    def observer(_edge):
+        release.wait(2.0)
+
+    link.edge_observer = observer
+    timer = None
+    try:
+        time.sleep(0.35)  # reader is blocked in observer; OK EARLY in pipe
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        expect_error(lambda: link.request("PING", timeout=1.5),
+                     DesynchronisedError,
+                     "idle OK EARLY must not reply to PING")
+    finally:
+        release.set()
+        if timer is not None:
+            timer.cancel()
+        link.close()
+
+
+def test_caller_timeout_desynchronises():
+    # A host that never reads stdin: a large command blocks the worker write,
+    # so only the caller-side timeout can fire.
+    code = "import time\ntime.sleep(30)\n"
+    link = AxisLink(cmd=[sys.executable, "-u", "-c", code], timeout=0.2)
+    try:
+        t0 = time.monotonic()
+        expect_error(lambda: link.request("X" * 200000, timeout=0.2),
+                     LinkTimeout, "caller-side timeout on blocked write")
+        elapsed = time.monotonic() - t0
+        if elapsed > 3.0:
+            raise AssertionError(f"caller timeout took too long: {elapsed:.2f} s")
+        eq(link._parser.desynchronised, True,
+           "caller timeout marks the link desynchronised")
+        expect_error(lambda: link.request("STATUS", timeout=0.2),
+                     DesynchronisedError, "request after caller timeout")
+    finally:
+        t0 = time.monotonic()
+        link.close()
+        if time.monotonic() - t0 > 5.0:
+            raise AssertionError("close hung after blocked write")
+
+
+def test_gate_timeout_desynchronises():
+    link = AxisLink(timeout=1.0)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_gate():
+        with link.exclusive():
+            holding.set()
+            release.wait(2.0)
+
+    holder = threading.Thread(target=hold_gate)
+    holder.start()
+    try:
+        if not holding.wait(1.0):
+            raise AssertionError("gate holder did not start")
+        t0 = time.monotonic()
+        expect_error(lambda: link.request("STATUS", timeout=0.15),
+                     LinkTimeout, "gate acquisition timeout")
+        if time.monotonic() - t0 > 1.0:
+            raise AssertionError("gate timeout took too long")
+        eq(link._parser.desynchronised, True,
+           "gate timeout marks the link desynchronised")
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+        link.close()
+
+
 # ---------------------------------------------------------------------------
 # Gantry guards (real host program)
 # ---------------------------------------------------------------------------
@@ -467,6 +606,25 @@ def test_gantry_move_before_home_refused():
            "fresh host status")
     finally:
         g.close()
+
+
+FAST_HOMING_PARAMS = (
+    ("PULSE", 1),
+    ("DIRSETUP", 1),
+    ("DIRHOLD", 1),
+    ("ACCEL", 100000),
+    ("HOMESPEED", 1000),
+    ("HOMEBACKOFF", 10),
+)
+UNREACHABLE_HOMING = HomingScenario(
+    switch_mm=Fraction(-1000),
+    release_mm=Fraction(-999),
+)
+
+
+def prepare_fast_homing(gantry, axis):
+    for name, value in FAST_HOMING_PARAMS:
+        gantry.set(axis, name, value)
 
 
 class HomeProbe:
@@ -491,44 +649,94 @@ class HomeProbe:
         return getattr(self.inner, name)
 
 
+class StopDuringHomeProbe:
+    """Sends STOP through the gantry when homing asserts the limit."""
+
+    def __init__(self, inner, gantry, axis):
+        self.inner = inner
+        self.gantry = gantry
+        self.axis = axis
+        self.stop_sent = False
+        self.log = inner.log
+
+    def request(self, text, timeout=None):
+        if text == "LIMIT 1" and not self.stop_sent:
+            self.stop_sent = True
+            self.gantry.stop(self.axis)
+        return self.inner.request(text, timeout)
+
+    def close(self):
+        return self.inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 def test_gantry_home_move_and_flag_cleared():
-    g = Gantry()
+    g = Gantry(trailing_wait=0.0)
     try:
+        eq(hasattr(Gantry, "home"), False, "legacy Gantry.home removed")
+        prepare_fast_homing(g, "x")
+        probe = HomeProbe(g.links["x"], g, "x")
+        g.links["x"] = probe
         eq(g.is_homed("x"), False, "not homed at start")
-        st = g.home("x")
+        result = g.home_supervised("x", scenario=HomingScenario())
+        eq(result.ok, True, "home_supervised success")
+        eq(probe.homed_at_home, [False],
+           "homed flag cleared before HOME sent")
+        st = result.status
         eq(isinstance(st, StatusReply), True, "home returns status")
         eq((st.state, st.pos, st.pos_text), ("IDLE", 0, "0"), "home status")
         eq(st.faults & 0x08, 0, "no HOMING_FAILED")
         eq(g.is_homed("x"), True, "homed after success")
         eq(g.is_homed("y"), False, "Y unaffected")
 
-        # Host run of this home sequence: 123 steps for homing + 3 for MOVE.
-        eq(st.steps, 123, "homing used 123 steps")
+        # Host run of this home sequence: 20 steps for homing + 3 for MOVE.
+        eq(st.steps, 20, "homing used 20 steps")
         st = g.move("x", 3)
-        eq((st.state, st.pos, st.steps), ("IDLE", 3, 126), "MOVE 3 from home")
+        eq((st.state, st.pos, st.steps), ("IDLE", 3, 23), "MOVE 3 from home")
         expect_error(lambda: g.move("y", 3), NotHomedError, "Y not homed")
 
         # Starting a HOME clears the homed flag before HOME is sent.
-        probe = HomeProbe(g.links["x"], g, "x")
-        g.links["x"] = probe
-        st = g.home("x", simulate_switch=False)
-        eq(probe.homed_at_home, [False], "homed flag cleared before HOME sent")
+        result = g.home_supervised("x", scenario=UNREACHABLE_HOMING)
+        eq(probe.homed_at_home, [False, False],
+           "homed flag cleared before second HOME sent")
+        eq(result.ok, False, "failed HOME result not ok")
+        st = result.status
         eq(st.state, "FAULT", "failed HOME ends in FAULT")
         eq(st.faults & 0x08, 0x08, "failed HOME sets HOMING_FAILED")
         eq(st.pos, None, "failed HOME leaves position invalid")
         eq(g.is_homed("x"), False, "failed HOME leaves homed false")
-        log_len = len(g.links["x"].log)
+        log_len = len(probe.log)
         expect_error(lambda: g.move("x", 1), NotHomedError,
                      "MOVE after failed HOME")
-        eq(len(g.links["x"].log), log_len, "MOVE after failure sent nothing")
+        eq(len(probe.log), log_len, "MOVE after failure sent nothing")
+    finally:
+        g.close()
+
+
+def test_gantry_supervised_home_stop_leaves_not_homed():
+    g = Gantry(trailing_wait=0.0)
+    try:
+        prepare_fast_homing(g, "x")
+        probe = StopDuringHomeProbe(g.links["x"], g, "x")
+        g.links["x"] = probe
+        result = g.home_supervised("x", scenario=HomingScenario())
+        eq(probe.stop_sent, True, "STOP sent during supervised HOME")
+        eq(result.ok, False, "STOP during HOME is not a successful home")
+        eq(g.is_homed("x"), False, "STOP during HOME leaves homed false")
+        expect_error(lambda: g.move("x", 1), NotHomedError,
+                     "MOVE after STOP during HOME")
     finally:
         g.close()
 
 
 def test_gantry_stop_clears_homed():
-    g = Gantry()
+    g = Gantry(trailing_wait=0.0)
     try:
-        g.home("x")
+        prepare_fast_homing(g, "x")
+        result = g.home_supervised("x", scenario=HomingScenario())
+        eq(result.ok, True, "home before STOP")
         eq(g.is_homed("x"), True, "homed before STOP")
         g.stop("x")
         eq(g.is_homed("x"), False, "STOP leaves homed false")
@@ -638,6 +846,64 @@ def test_keepalive_no_interleave():
         link.close()
 
 
+def test_keepalive_delayed_command():
+    # The host delays its SLOW reply by 200 ms.  Keepalives fall due every
+    # 50 ms and must wait behind that command; every command/reply pair in
+    # the link log must match.
+    code = (
+        "import sys, time\n"
+        "for line in sys.stdin:\n"
+        "    cmd = line.strip()\n"
+        "    if cmd == 'SLOW':\n"
+        "        time.sleep(0.2)\n"
+        "        sys.stdout.write('OK SLOW\\n')\n"
+        "    elif cmd == 'PING':\n"
+        "        sys.stdout.write('OK PING\\n')\n"
+        "    elif cmd == 'KEEPALIVE':\n"
+        "        sys.stdout.write('OK KEEPALIVE\\n')\n"
+        "    else:\n"
+        "        sys.stdout.write('ERR SYNTAX\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    link = AxisLink(cmd=[sys.executable, "-u", "-c", code], timeout=2.0)
+    ka = KeepAlive(link, interval=0.05)
+    try:
+        ka.start()
+        reply = link.request("SLOW")
+        eq(isinstance(reply, OkReply), True, "SLOW reply type")
+        eq(reply.payload, "SLOW", "SLOW reply payload")
+        for _ in range(6):
+            reply = link.request("PING")
+            eq(isinstance(reply, OkReply), True, "PING reply type")
+            eq(reply.payload, "PING", "PING reply payload")
+        time.sleep(0.12)
+        ka.stop()
+        eq(ka.errors, [], "keepalive errors")
+        if ka.sent < 1:
+            raise AssertionError(f"keepalive was not sent: sent={ka.sent}")
+        expected = {
+            "SLOW": "SLOW",
+            "PING": "PING",
+            "KEEPALIVE": "KEEPALIVE",
+        }
+        keepalive_replies = 0
+        for command, reply in link.log:
+            eq(isinstance(reply, OkReply), True,
+               f"{command!r} reply type")
+            if command not in expected:
+                raise AssertionError(f"unexpected command in log: {command!r}")
+            eq(reply.payload, expected[command],
+               f"{command!r} paired with its own reply")
+            if command == "KEEPALIVE":
+                keepalive_replies += 1
+        eq(keepalive_replies, ka.sent,
+           "every keepalive got OK KEEPALIVE")
+        eq(link._parser.desynchronised, False, "link not desynchronised")
+    finally:
+        ka.stop()
+        link.close()
+
+
 def test_keepalive_stop():
     link = AxisLink()
     ka = KeepAlive(link, interval=0.02)
@@ -664,6 +930,7 @@ TESTS = [
     test_ok_fixtures,
     test_notice_fixtures,
     test_edge_dump_fixtures,
+    test_notices_inside_edges_dump,
     test_err_fixtures,
     test_status_fixtures,
     test_status_malformed_fixtures,
@@ -673,12 +940,18 @@ TESTS = [
     test_unsolicited_reply_and_desync,
     test_axis_link_real_host,
     test_axis_link_timeout_and_no_deadlock,
+    test_trailing_fatal_fails_same_request,
+    test_idle_terminal_not_accepted_as_next_reply,
+    test_caller_timeout_desynchronises,
+    test_gate_timeout_desynchronises,
     test_gantry_move_before_home_refused,
     test_gantry_home_move_and_flag_cleared,
+    test_gantry_supervised_home_stop_leaves_not_homed,
     test_gantry_stop_clears_homed,
     test_gantry_bench_override,
     test_gantry_forcevalid_refused,
     test_keepalive_no_interleave,
+    test_keepalive_delayed_command,
     test_keepalive_stop,
 ]
 

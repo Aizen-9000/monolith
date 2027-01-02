@@ -31,11 +31,30 @@ python tests/client/test_client.py
 The output has the same `PASS`/`FAIL` lines and `SUMMARY` line as the
 simulator tests.
 
+## Integration tests (Stage 3)
+
+The integration tests cover the virtual-time driver, the ADVANCE/EDGES/LIMIT
+supervisor, homing chunk-size invariance, and the baseline and serpentine
+scans against two real axis hosts (SPEC C7 and C11).
+
+```sh
+python tests/integration/test_integration.py
+```
+
+The separate slow homing test uses the real default homing parameters
+(PULSE 10, ACCEL 400, HOMEBACKOFF 50, HOMESPEED 1000) at 100 us and 10 us.
+Run it with:
+
+```sh
+python tests/integration/test_integration.py --slow
+```
+
 ## Mutation runner
 
 `tools/mutate.py` runs the deliberate mutation plan of `SPEC.md` Section 6,
-C12, for the code that exists so far: the eleven Stage 2 simulator mutations
-and the eight Stage 3a client mutations. Run it from anywhere:
+C12, for the code that exists so far: the eleven Stage 2 simulator mutations,
+the twelve Stage 3a client mutations, the twenty-four Stage 3 supervisor,
+homing, and scan mutations, and the three Stage 3 truth-firewall mutations. Run it from anywhere:
 
 ```sh
 python tools/mutate.py
@@ -45,8 +64,9 @@ The script:
 
 1. copies this project to a temporary directory (the original tree is not
    changed);
-2. checks that the unmodified copy passes both test suites
-   (`tests/sim/test_sim.py` and `tests/client/test_client.py`);
+2. checks that the unmodified copy passes all test suites
+   (`tests/sim/test_sim.py`, `tests/client/test_client.py`,
+   `tests/client/test_firewall.py`, and `tests/integration/test_integration.py`);
 3. applies each deliberate bug in a fresh copy, one at a time, and runs the
    test file that must catch it;
 4. prints a table with the mutation name, the failing tests, and the first

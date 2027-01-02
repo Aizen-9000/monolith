@@ -497,7 +497,8 @@ def test_params_importers():
                     if alias.name in ("sim.params", "sim"):
                         importers.add(path.stem)
     # Expected importer list: truth-side modules only.
-    eq(importers, {"model", "truth"}, "modules importing sim.params")
+    eq(importers, {"model", "truth", "scan_sim"},
+       "modules importing sim.params")
     # Estimator-facing simulator modules must not import params.
     for name in ("scan", "target", "sensor"):
         eq(name in importers, False, f"{name} must not import params")

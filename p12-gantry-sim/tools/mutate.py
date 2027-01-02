@@ -34,7 +34,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 SIM_TESTS = "tests/sim/test_sim.py"
 CLIENT_TESTS = "tests/client/test_client.py"
-BASELINE_SUITES = (SIM_TESTS, CLIENT_TESTS)
+INTEGRATION_TESTS = "tests/integration/test_integration.py"
+FIREWALL_TESTS = "tests/client/test_firewall.py"
+BASELINE_SUITES = (SIM_TESTS, CLIENT_TESTS, FIREWALL_TESTS,
+                   INTEGRATION_TESTS)
 
 # ---------------------------------------------------------------------------
 # Mutation definitions: (name, test file, relative file, exact old, new text)
@@ -86,8 +89,47 @@ def _load_mutations():
     - FATAL ignored: FATAL branch returns a Notice, not a FatalReport;
     - EDGE LOST ignored: EdgeLost.is_fatal always False;
     - HOME-before-MOVE guard disabled: interlock condition replaced by False;
-    - a keep-alive interleaved with a command: KEEPALIVE bypasses the
+    - trailing FATAL/EDGE LOST check removed: a terminal reply completes the
+      request without waiting for the trailing scan-fatal line;
+    - pending flag set during idle drain: an idle terminal line already in
+      the pipe is accepted as the next request's reply;
+    - caller timeout does not call _timed_out: the link is not marked
+      desynchronised;
+    - gate timeout does not call _timed_out: the link is not marked
+      desynchronised;
+    - keep-alive does not take the request gate: KEEPALIVE bypasses the
       request/response lock and request queue.
+
+    Stage 3 (supervisor, homing, scan, C7/C11):
+    - homing supervisor never deasserts the limit switch on release;
+    - homing checkpoint grid uses the ADVANCE chunk cap (chunk-dependent);
+    - supervisor ignores the ADVANCE chunk cap;
+    - supervisor accepts a discontinuous EDGE sequence;
+    - scan records nominal speed instead of measured edge speed;
+    - serpentine planned X direction fixed to +1;
+    - scan continues after a failed HOME instead of blocking the map;
+    - homed flag set from any HOME status instead of only a successful result;
+    - homing checkpoint cap removed (checkpoint_us > 100 accepted);
+    - homing chunk cap removed (chunk_cap_us > 100 accepted);
+    - scan lets EdgeStreamError escape unwrapped;
+    - scan lets ScanFatalError escape unwrapped;
+    - scan failure drops the completed line count;
+    - scan accepts a non-IDLE axis after a move;
+    - scan ignores a blocking fault after a move;
+    - scan ignores a move that ends with STEP high;
+    - scan accepts a step count mismatch;
+    - scan ignores a line constant-speed error;
+    - scan internal line sample count invariant broken;
+    - scan internal trigger count invariant broken;
+    - scan internal duplicate sample invariant broken;
+    - scan internal total sample count invariant broken;
+    - scan internal final X position invariant broken;
+    - scan internal final Y position invariant broken.
+
+    Stage 3 truth firewall (C9):
+    - base seed added to scan metadata;
+    - truth record attached to the observation sample;
+    - an estimator module imports sim.truth.
     """
     return [
         ("backlash sign flipped", SIM_TESTS, "sim/model.py", PLAY_BLOCK, """    if e > half:
@@ -185,18 +227,215 @@ def _load_mutations():
         ("HOME-before-MOVE guard disabled", CLIENT_TESTS, "client/gantry.py",
          "        if not (self._homed[axis] or self._bench_valid[axis]):",
          "        if False:"),
-        ("keep-alive interleaved with a command", CLIENT_TESTS,
+        ("trailing FATAL check removed", CLIENT_TESTS,
+         "client/axis_link.py",
+         """        failure = self._trailing_fatal(req)
+        if failure is not None:
+""",
+         """        failure = None
+        if failure is not None:
+"""),
+        ("pending flag set before idle line rejected", CLIENT_TESTS,
+         "client/protocol.py",
+         """            event = self._parse_terminal(keyword, sep, rest, text)
+            if not self.pending:
+                raise UnsolicitedReplyError(
+                    f"terminal reply with no pending request: {text!r}"
+                )
+            self.pending = False
+""",
+         """            event = self._parse_terminal(keyword, sep, rest, text)
+            self.pending = True
+            if not self.pending:
+                raise UnsolicitedReplyError(
+                    f"terminal reply with no pending request: {text!r}"
+                )
+            self.pending = False
+"""),
+        ("caller timeout does not call _timed_out", CLIENT_TESTS,
+         "client/axis_link.py",
+         """            if not req.done.wait(t + 1.0):
+                self._timed_out(req)
+                raise LinkTimeout(
+                    f"no reply to {text!r} within {t} s "
+""",
+         """            if not req.done.wait(t + 1.0):
+                raise LinkTimeout(
+                    f"no reply to {text!r} within {t} s "
+"""),
+        ("gate timeout does not call _timed_out", CLIENT_TESTS,
+         "client/axis_link.py",
+         """        if not self._gate.acquire(timeout=t):
+            self._timed_out(req)
+            raise LinkTimeout(
+                f"no request lock for {text!r} within {t} s "
+""",
+         """        if not self._gate.acquire(timeout=t):
+            raise LinkTimeout(
+                f"no request lock for {text!r} within {t} s "
+"""),
+        ("keep-alive does not take the gate", CLIENT_TESTS,
          "client/axis_link.py",
          """        req = _Request(text, t)
-        with self._gate:
+        if not self._gate.acquire(timeout=t):
 """,
          """        req = _Request(text, t)
         if text == "KEEPALIVE":
             self._proc.stdin.write(b"KEEPALIVE\\n")
             self._proc.stdin.flush()
             return OkReply("KEEPALIVE", "OK KEEPALIVE")
-        with self._gate:
+        if not self._gate.acquire(timeout=t):
 """),
+        # -- Stage 3: virtual-time driver, homing supervisor, scan -------
+        ("homing supervisor does not release limit", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         """            elif (self.limit_asserted
+                  and machine_pos >= scenario.release_mm):
+                self.limit(0)
+""",
+         """            elif False:
+                self.limit(0)
+"""),
+        ("homing checkpoint depends on chunk cap", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         """        start_now = self.advance_once(0)
+        self.limit(self._initial_switch_state(scenario))
+""",
+         """        checkpoint_us = chunk_cap_us * 10
+        start_now = self.advance_once(0)
+        self.limit(self._initial_switch_state(scenario))
+"""),
+        ("supervisor ignores ADVANCE chunk cap", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         "            step = min(chunk_cap_us, remaining)",
+         "            step = remaining"),
+        ("supervisor accepts discontinuous EDGE sequence", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         "            if edge.seq != expected_seq:",
+         "            if False:"),
+        ("scan uses nominal speed for v_x", INTEGRATION_TESTS,
+         "client/scan.py",
+         '                "v_x": obs["v_x"],',
+         '                "v_x": float(Fraction(v_st) * s),'),
+        ("serpentine direction fixed +1", INTEGRATION_TESTS,
+         "client/scan.py",
+         "            direction = 1 if line_index % 2 == 0 else -1",
+         "            direction = 1"),
+        ("scan continues after failed HOME", INTEGRATION_TESTS,
+         "client/scan.py",
+         """        if not result.ok:
+            raise HomingBlocked(
+                f"HOME failed on axis {axis}: {result.error}; no map produced"
+            )
+""",
+         """        if not result.ok:
+            continue
+"""),
+        ("homed flag set on any HOME reply", CLIENT_TESTS,
+         "client/gantry.py",
+         """            if result.ok:
+                self._homed[name] = True
+""",
+         """            if result.status is not None:
+                self._homed[name] = True
+"""),
+        ("homing checkpoint cap removed", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         "or not (1 <= checkpoint_us <= CHECKPOINT_US)):",
+         "or not (1 <= checkpoint_us)):"),
+        ("homing chunk cap removed", INTEGRATION_TESTS,
+         "client/supervisor.py",
+         "or not (1 <= chunk_cap_us <= CHECKPOINT_US)):",
+         "or not (1 <= chunk_cap_us)):"),
+        ("scan lets EdgeStreamError escape", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    except (EdgeStreamError, ScanFatalError) as exc:",
+         "    except ScanFatalError as exc:"),
+        ("scan lets ScanFatalError escape", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    except (EdgeStreamError, ScanFatalError) as exc:",
+         "    except EdgeStreamError as exc:"),
+        ("scan failure drops completed line count", INTEGRATION_TESTS,
+         "client/scan.py",
+         '        raise ScanFailure(reason, progress["completed_lines"]) from exc',
+         "        raise ScanFailure(reason, 0) from exc"),
+        ("scan accepts non-IDLE axis after move", INTEGRATION_TESTS,
+         "client/scan.py",
+         '        if status.state != "IDLE":\n',
+         "        if False:\n"),
+        ("scan ignores blocking fault after move", INTEGRATION_TESTS,
+         "client/scan.py",
+         """        if status.faults & BLOCKING_FAULTS:
+            raise ScanFailure(
+                f"{label}: axis {axis} blocking fault "
+""",
+         """        if False:
+            raise ScanFailure(
+                f"{label}: axis {axis} blocking fault "
+"""),
+        ("scan ignores STEP high at move end", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    if dump.step_level != 0:\n",
+         "    if False:\n"),
+        ("scan accepts step count mismatch", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    if len(rising) != abs(expected_delta):\n",
+         "    if False:\n"),
+        ("scan ignores line constant-speed error", INTEGRATION_TESTS,
+         "client/scan.py",
+         "        if line_check.error is not None:\n",
+         "        if False:\n"),
+        ("scan line sample count invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "        if len(line_check.samples) != spec.n_x:\n",
+         "        if len(line_check.samples) != spec.n_x + 1:\n"),
+        ("scan trigger count invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "            if abs_trigger_count != n_x:\n",
+         "            if abs_trigger_count != n_x + 1:\n"),
+        ("scan duplicate sample invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "            if direction > 0:\n"
+         "                point_index = trig.point_index\n",
+         "            if direction > 0:\n"
+         "                point_index = 0\n"),
+        ("scan sample count invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    expected_samples = spec.n_x * spec.n_y\n",
+         "    expected_samples = spec.n_x * spec.n_y + 1\n"),
+        ("scan final X position invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    if status_x.pos != line_end_count:\n",
+         "    if status_x.pos != line_end_count + 1:\n"),
+        ("scan final Y position invariant broken", INTEGRATION_TESTS,
+         "client/scan.py",
+         "    if status_y.pos != grid_y[-1]:\n",
+         "    if status_y.pos != grid_y[-1] + 1:\n"),
+        # -- Stage 3 truth firewall (C9) ---------------------------------
+        ("seed added to scan metadata", FIREWALL_TESTS,
+         "client/scan.py",
+         """        "n_x": spec.n_x,
+        "n_y": spec.n_y,
+    }
+""",
+         """        "n_x": spec.n_x,
+        "n_y": spec.n_y,
+        "seed": spec.seed,
+    }
+"""),
+        ("truth attached to observation", FIREWALL_TESTS,
+         "client/scan.py",
+         """                "reading": obs["reading"],
+                "metadata": dict(metadata),
+""",
+         """                "reading": obs["reading"],
+                "truth": tr,
+                "metadata": dict(metadata),
+"""),
+        ("estimator module imports sim.truth", FIREWALL_TESTS,
+         "estimators/__init__.py",
+         '"""Calibration estimators package (reserved for Stage 4)."""',
+         '"""Calibration estimators package (reserved for Stage 4)."""\n\nfrom sim.truth import score_scan'),
     ]
 
 

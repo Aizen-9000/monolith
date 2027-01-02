@@ -11,6 +11,7 @@ residual, Y residual, sensor noise, and each test scenario.
 """
 
 import hashlib
+from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
@@ -88,3 +89,41 @@ def make_sensor(base_seed, p=_params.DEFAULTS):
     """SpotSensor whose noise stream is the labeled 'sensor_noise' stream."""
     return SpotSensor(stream_rng(base_seed, "sensor_noise"),
                       float(p.sigma_spot), float(p.sigma_sensor))
+
+
+@dataclass(frozen=True)
+class ScanScore:
+    """Truth-side scoring object for one completed scan run.
+
+    It is held only in the truth registry and is never passed to an estimator.
+    The estimator-visible result carries only the opaque `result_id`.
+    """
+
+    result_id: str
+    base_seed: int
+    truth_records: tuple
+
+
+_SCAN_RUNS = {}
+_NEXT_RUN = 0
+
+
+def record_scan(base_seed, truth_records):
+    """Store a separate run record and return its opaque result id."""
+    global _NEXT_RUN
+    _NEXT_RUN += 1
+    result_id = f"scan-{_NEXT_RUN}"
+    _SCAN_RUNS[result_id] = ScanScore(
+        result_id=result_id,
+        base_seed=int(base_seed),
+        truth_records=tuple(truth_records),
+    )
+    return result_id
+
+
+def score_scan(result_id):
+    """Return the truth-side ScanScore object for `result_id`."""
+    try:
+        return _SCAN_RUNS[result_id]
+    except KeyError:
+        raise KeyError(f"unknown scan result id {result_id!r}") from None

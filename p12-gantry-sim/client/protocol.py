@@ -202,6 +202,10 @@ class ReplyParser:
         self.pending = True
 
     # -- byte stream -------------------------------------------------------
+    def has_buffered(self) -> bool:
+        """True when a partial line is still in the parser buffer."""
+        return bool(self._buf)
+
     def feed(self, data: bytes) -> list:
         """Consume a byte chunk and return the events it completes, in order."""
         if self.desynchronised:
@@ -317,7 +321,7 @@ class ReplyParser:
         direction_text = m.group(5)
         if seq > UINT64_MAX or time_us > UINT64_MAX:
             raise MalformedReplyError(f"EDGE number out of range: {text!r}")
-        if direction_text not in ("+1", "-1", "0"):
+        if direction_text not in ("+1", "-1", "1", "0"):
             raise MalformedReplyError(f"bad EDGE direction: {text!r}")
         direction = int(direction_text)
         if direction != 0 and not (signal == "STEP" and level == 1):

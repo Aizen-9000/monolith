@@ -8,25 +8,22 @@ Guards implemented here:
   before `move()` is allowed without a home.  The override sets a separate
   `bench_valid` flag, never `homed`, and logs that the position is assumed.
   There is no constructor flag that bypasses the interlock.
-- Starting a `HOME` immediately clears the homed flag for that axis.
+- `home_supervised()` runs the supervised HOME.  Starting it immediately
+  clears the homed flag for that axis; only a successful result sets it.
 - `STOP` or a failed `HOME` leaves the homed flag false; an `ERR POSITION`
   reply while the cached flag is true also clears it.
+- The legacy `home()` helper was removed.  Tests use `home_supervised()`.
 """
 
 import logging
 
 from .axis_link import AxisLink
 from .protocol import ErrReply, OkReply, StatusReply
+from .supervisor import AxisSupervisor
 
 FAULT_HOMING_FAILED = 0x08
 AXES = ("x", "y")
 
-# Host-only simulation timings for a successful HOME with the p01 defaults
-# (HOMEDIR=-1, HOMESPEED=1000 steps/s, ACCEL=400 steps/s^2, HOMEBACKOFF=50).
-# The simulated switch is asserted after the approach time and released
-# during the back-off.
-HOME_APPROACH_US = 600000
-HOME_RELEASE_US = 100000
 RUNIDLE_LIMIT = "RUNIDLE 120000000"
 
 
@@ -41,14 +38,18 @@ class NotHomedError(GantryError):
 class Gantry:
     """Two axis links plus the homing and bench-override interlock."""
 
-    def __init__(self, links=None, exe=None, timeout: float = 5.0) -> None:
+    def __init__(self, links=None, exe=None, timeout: float = 5.0,
+                 trailing_wait=None) -> None:
         if links is None:
             links = {
-                axis: AxisLink(exe=exe, timeout=timeout) for axis in AXES
+                axis: AxisLink(exe=exe, timeout=timeout,
+                               trailing_wait=trailing_wait)
+                for axis in AXES
             }
         self.links = dict(links)
         self._homed = {axis: False for axis in AXES}
         self._bench_valid = {axis: False for axis in AXES}
+        self._supervisors = {}
         self.bench_log = []
         self.logger = logging.getLogger("p12.gantry")
 
@@ -79,6 +80,35 @@ class Gantry:
     def is_bench_valid(self, axis: str) -> bool:
         return self._bench_valid[self._check_axis(axis)]
 
+    def supervisor(self, axis: str) -> AxisSupervisor:
+        self._check_axis(axis)
+        sup = self._supervisors.get(axis)
+        if sup is None:
+            sup = AxisSupervisor(self.links[axis])
+            self._supervisors[axis] = sup
+        return sup
+
+    def set(self, axis: str, name: str, value):
+        """Send SET <name> <value> on one axis and check the exact reply."""
+        self._check_axis(axis)
+        key = str(name).upper()
+        reply = self.links[axis].request(f"SET {key} {value}")
+        if not (isinstance(reply, OkReply)
+                and reply.payload == f"{key} {value}"):
+            raise GantryError(f"SET {key} {value} failed: {reply!r}")
+        return reply
+
+    def get(self, axis: str, name: str):
+        """Send GET <name> on one axis; return the parameter value text."""
+        self._check_axis(axis)
+        key = str(name).upper()
+        reply = self.links[axis].request(f"GET {key}")
+        prefix = f"{key} "
+        if not (isinstance(reply, OkReply)
+                and reply.payload.startswith(prefix)):
+            raise GantryError(f"GET {key} failed: {reply!r}")
+        return reply.payload[len(prefix):]
+
     # -- operations --------------------------------------------------------
     def status(self, axis: str) -> StatusReply:
         self._check_axis(axis)
@@ -87,36 +117,34 @@ class Gantry:
             raise GantryError(f"STATUS reply expected, got {reply!r}")
         return reply
 
-    def home(self, axis=None, simulate_switch: bool = True):
-        """Home one or both axes; the homed flag is cleared before sending."""
+    def home_supervised(self, axis, scenario=None, chunk_cap_us: int = 100,
+                        checkpoint_us: int = 100):
+        """Home with the virtual-time limit-switch supervisor (SPEC 3.3)."""
         axes = self._axis_list(axis)
         for name in axes:
             self._homed[name] = False
         results = {}
         for name in axes:
-            link = self.links[name]
-            reply = link.request("HOME")
-            if not (isinstance(reply, OkReply) and reply.payload == "HOMING"):
-                results[name] = reply
-                continue
-            if simulate_switch:
-                link.request(f"ADVANCE {HOME_APPROACH_US}")
-                link.request("LIMIT 1")
-                link.request(f"ADVANCE {HOME_RELEASE_US}")
-                link.request("LIMIT 0")
-            link.request(RUNIDLE_LIMIT)
-            status = self.status(name)
-            ok = (
-                isinstance(status, StatusReply)
-                and status.state == "IDLE"
-                and status.valid_position
-                and status.pos == 0
-                and (status.faults & FAULT_HOMING_FAILED) == 0
+            result = self.supervisor(name).home(
+                scenario=scenario,
+                chunk_cap_us=chunk_cap_us,
+                checkpoint_us=checkpoint_us,
             )
-            if ok:
+            if result.ok:
                 self._homed[name] = True
-            results[name] = status
+            results[name] = result
         return results if axis is None else results[axis]
+
+    def scan(self, spec=None, scenario=None, scenarios=None,
+             homing_chunk_cap_us: int = 100,
+             homing_checkpoint_us: int = 100):
+        """Home, configure, run the scan and return the observation block."""
+        from .scan import run_scan
+        return run_scan(
+            self, spec=spec, scenario=scenario, scenarios=scenarios,
+            homing_chunk_cap_us=homing_chunk_cap_us,
+            homing_checkpoint_us=homing_checkpoint_us,
+        )
 
     def force_valid(self, axis: str):
         """Bench override: only `OK FORCEVALID 0` sets bench_valid."""
